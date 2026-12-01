@@ -1,0 +1,16 @@
+{
+  "name": "2080-los-ultimos-dias",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pruebas locales del juego 2080 · Los últimos días",
+  "scripts": {
+    "dev": "node dev-server.js",
+    "dev:reset": "node dev-server.js --reset",
+    "test": "node tests/backend.test.js",
+    "test:ui": "node tests/ui.test.js",
+    "test:all": "node tests/backend.test.js && node tests/ui.test.js"
+  },
+  "devDependencies": {
+    "jsdom": "^29.1.1"
+  }
+}
