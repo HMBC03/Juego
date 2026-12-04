@@ -1,0 +1,24 @@
+{
+  "id": "FEAT-001",
+  "type": "chore",
+  "description": "Environment setup and green baseline. Install dependencies and confirm the existing backend and UI test suites pass before any change, so later regressions can be attributed.",
+  "status": "completed",
+  "steps": [
+    "From C:\\Users\\Usuario\\Downloads\\jeugo run `npm.cmd install` (jsdom ^29.1.1 is the only devDependency and is already in node_modules; if the registry is unreachable, confirm node_modules/jsdom exists and continue).",
+    "Run `npm.cmd run test:all` and confirm both tests/backend.test.js (ends with 'BACKEND TESTS PASSED') and tests/ui.test.js pass with exit code 0.",
+    "Run `node --check dev-server.js`.",
+    "Try once `npm.cmd view @electric-sql/pglite version` to learn whether the npm registry is reachable from this environment; record the result (reachable or ENOTFOUND) in findings because FEAT-004 depends on it.",
+    "Try once `supabase --version` (scoop shim) and record whether the Supabase CLI runs in this environment; FEAT-004 uses it for `supabase migration new` if available.",
+    "Do not modify any tracked file in this feature."
+  ],
+  "acceptance_criteria": [
+    "`npm.cmd run test:all` exits 0 on the unmodified tree",
+    "findings records npm registry reachability and Supabase CLI availability"
+  ],
+  "verification": [
+    "npm.cmd run test:all",
+    "git status shows no changes to tracked files"
+  ],
+  "blocked_reason": null,
+  "findings": "Baseline green on unmodified tree (commit 79c80d7). `npm.cmd install` -> 'up to date' (works offline, jsdom already in node_modules). `npm.cmd run test:all` exit 0: backend ends with 'BACKEND TESTS PASSED', UI ends with 'UI TESTS PASSED'. `node --check dev-server.js` exit 0. NPM REGISTRY: NOT reachable, `npm.cmd view @electric-sql/pglite version` fails with 'getaddrinfo ENOTFOUND registry.npmjs.org' (exit 1). FEAT-004 cannot install @electric-sql/pglite; make PGlite tests skip with a clear message when the module is missing. SUPABASE CLI: NOT usable. The scoop shim fails with 'Shim: Could not create process with command \"C:\\Users\\Usuario\\scoop\\apps\\supabase\\current\\supabase.exe\" --version' and that exe path does not exist (CommandNotFoundException when invoked directly). FEAT-004 must create migration files by hand as supabase/migrations/<YYYYMMDDHHMMSS>_<name>.sql. No tracked files modified. Note: `npm.cmd install` rewrites package-lock.json line endings (zero-content diff, core.autocrlf=true) so git flags it as modified; restored with `git checkout -- package-lock.json`. Later features should not commit a line-ending-only package-lock.json change unless they really change dependencies. git status shows only untracked .agents/tasks/. No commit made because the feature changes no tracked files."
+}

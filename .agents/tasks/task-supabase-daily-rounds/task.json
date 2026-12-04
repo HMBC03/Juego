@@ -1,0 +1,30 @@
+﻿{
+    "task_id":  "task-supabase-daily-rounds",
+    "task_description":  "(1A) Remove the 3-country minimum to start a game. (1B) Replace typed rounds with a daily calendar mode: the host picks a final date (default 15 December), 1 round per calendar day, rounds change at local midnight (assumed America/Bogota), Terminar ronda no longer advances the round, the game ends at 00:00 of the final date and shows the global ranking. (2) Migrate fully off Google Apps Script/Drive to Supabase Free (Postgres + Edge Function running the same engine + pg_cron daily close + Realtime) with a free static frontend host (GitHub Pages), layered backups so data is not lost, and Spanish docs confirming the free plan covers 3 weeks.",
+    "status":  "blocked",
+    "feature_order":  [
+                          "FEAT-001",
+                          "FEAT-002",
+                          "FEAT-006",
+                          "FEAT-003",
+                          "FEAT-004",
+                          "FEAT-005"
+                      ],
+    "blocked_reason":  {
+                           "retryable":  true,
+                           "detail":  "Stopped at user request (immediate report, running out of tokens) after review v1 = NEEDS_CHANGES. 9 review issues pending, plan recorded in 2026-12-03-234753-review.md (section Respuesta del coder (v1)). FEAT-004: Edge Function game still a probe; user must deploy manually."
+                       },
+    "assumptions":  [
+                        "Midnight is America/Bogota (UTC-5): the user did not answer; appsscript.json and the machine use America/Bogota. Configurable via GAME_TIMEZONE / config.timeZone.",
+                        "No Supabase project or keys exist yet; deployment and secret setup are manual steps documented in README.",
+                        "Whether an in-progress Apps Script game must be moved is unknown; an import command for \u00272080 Â· estado.json\u0027 is provided.",
+                        "Round 1 is the start day, even if the host starts late in the day.",
+                        "\u0027live\u0027 minutes mode is kept as a quick test mode with typed rounds; \u0027continuous\u0027 is removed from the UI but still accepted for old states."
+                    ],
+    "verification":  {
+                         "build":  "pass",
+                         "tests":  "pass",
+                         "test_quality":  "pass",
+                         "summary":  "npm.cmd run test:all exit 0 (BACKEND, STORE, UI TESTS PASSED; PGlite SQL tests skipped, SQL verified on live project by FEAT-004). node --check dev-server.js and scripts/admin.js OK. No Apps Script APIs left. No secrets in git history (only test fixtures). Daily-mode tests use a fake clock and exercise new code paths. FEAT-004 remains blocked (non-retryable): Edge Function upload must be done by the user."
+                     }
+}
