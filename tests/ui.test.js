@@ -139,7 +139,7 @@ const server = {
   }
 };
 
-function makeDom(preload) {
+function makeDom(preload, storage) {
   const vc = new VirtualConsole();
   const errors = [];
   vc.on('jsdomError', e => errors.push(e.message));
@@ -151,6 +151,7 @@ function makeDom(preload) {
       window.HTMLElement.prototype.scrollIntoView = function () {};
       window.matchMedia = function () { return { matches: false, addListener() {}, removeListener() {} }; };
       if (preload) window.localStorage.setItem('d2080.session.v2', JSON.stringify(preload));
+      Object.keys(storage || {}).forEach(k => window.localStorage.setItem(k, storage[k]));
       window.google = {
         script: {
           run: {
@@ -235,7 +236,7 @@ function assert(condition, message) {
   const unDayState = w.Game2080.state;
   unDayState.roundEndsAt = unDayState.dayEndsAt - 6 * 3600000;
   w.Game2080.state = unDayState;
-  assert($('roundDeadline').textContent.includes('La ONU vota de 18:00 a 24:00'), 'UN days mention the 18:00 to 24:00 vote');
+  assert($('roundDeadline').textContent.includes('La ONU vota de 18:00 a 23:00; de 23:00 a 24:00 se ve el cierre (y la Asamblea si aplica)'), 'UN days mention the 18:00 to 23:00 vote and the 23:00 to 24:00 close');
   const liveState = w.Game2080.state;
   liveState.mode = 'live'; liveState.config.mode = 'live';
   w.Game2080.state = liveState;
@@ -424,6 +425,38 @@ function assert(condition, message) {
   await sleep(80);
   server.joinRoom = origJoin;
   assert(joinArgs && joinArgs[2] === '' && !$('game').hidden, 'a registered player re-enters with code, name and PIN only (no role)');
+
+  // Partida diaria: el resumen de cada cierre aparece una vez por navegador, también tras recargar la página.
+  const dailySummary = { round: 4, crisis: 36, players: [{ id: 'p1', name: 'Leonardo', populationBefore: 10, population: 11, populationLost: 0, trustBefore: 6, trust: 6, growth: 1, deficit: 0, waterNeed: 5, waterPaid: 5, foodNeed: 5, foodPaid: 5 }] };
+  Object.assign(currentState, { mode: 'daily', phase: 'action', round: 5, startDate: '2026-12-03', summary: null, lastSummary: dailySummary, catastrophe: null, paused: false });
+  Object.assign(currentState.config, { mode: 'daily', endDate: chosenEndDate, timeZone: 'America/Bogota' });
+  currentState.dayEndsAt = Date.now() + 3600000; currentState.roundEndsAt = currentState.dayEndsAt;
+  currentState.own.currentEvents = []; currentState.un.active = false; currentState.un.canAssembly = false;
+  const session = { room: roomCode, playerId: 'p1', pin: '1234' };
+  ctx.dom.window.close();
+  ctx = makeDom(session);
+  w = ctx.dom.window; d = w.document; $ = id => d.getElementById(id);
+  await sleep(100);
+  assert(!$('summaryDialog').hidden && $('summaryTitle').textContent === 'Resumen de la ronda 4' && $('summaryContent').textContent.includes('10 → 11'), 'daily mode shows the previous round summary after the midnight change');
+  assert($('assemblyButton').hidden, 'the Assembly button is hidden outside the summary phase');
+  $('summaryDialog').querySelector('[data-close-dialog]').click();
+  w.Game2080.state = w.Game2080.state;
+  assert($('summaryDialog').hidden, 'the daily summary opens only once per closed round');
+  const stored = {};
+  for (let i = 0; i < w.localStorage.length; i++) { const k = w.localStorage.key(i); stored[k] = w.localStorage.getItem(k); }
+  assert(Object.keys(stored).some(k => /^d2080\.summary\..+\.4$/.test(k)), 'the seen daily summary is remembered in localStorage by room and round');
+  ctx.dom.window.close();
+  ctx = makeDom(session, stored);
+  w = ctx.dom.window; d = w.document; $ = id => d.getElementById(id);
+  await sleep(100);
+  assert(!$('game').hidden && $('summaryDialog').hidden, 'reloading the page does not show the same daily summary again');
+  const closeState = w.Game2080.state;
+  closeState.phase = 'summary'; closeState.round = 6; closeState.summary = Object.assign({}, dailySummary, { round: 6 }); closeState.lastSummary = closeState.summary; closeState.un.canAssembly = true;
+  closeState.summaryEndsAt = closeState.dayEndsAt;
+  w.Game2080.state = closeState;
+  assert(!$('summaryDialog').hidden && $('summaryTitle').textContent === 'Resumen de la ronda 6' && !$('assemblyButton').hidden, 'the 23:00 close of a UN day shows the new summary with the Assembly button');
+  assert($('roundExplain').textContent.includes('hasta medianoche') && $('roundExplain').textContent.includes('Asamblea'), 'the daily summary round bar explains the window until midnight');
+  assert(ctx.errors.length === 0, 'no daily summary errors: ' + ctx.errors.join(' | '));
   ctx.dom.window.close();
 
   console.log(fails === 0 ? 'UI TESTS PASSED' : 'UI TESTS FAILED: ' + fails);

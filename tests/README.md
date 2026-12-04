@@ -19,7 +19,7 @@ El arnés ejecuta una partida real del nuevo modelo y comprueba:
 - Apertura de la ONU en la ronda 3, votos secretos y resultados públicos al cerrar.
 - Repetición por Asamblea sin duplicar el consumo de la ronda.
 - Crisis oficial frente a real, final de partida, legado y reinicio.
-- Partida diaria con reloj simulado (`ctx.now_`): sala por defecto hasta el 15 de diciembre (12 rondas el 3 de diciembre), inicio con un solo país, cierre a medianoche de Bogotá, ONU de 18:00 a 24:00, Terminar ronda y votos completos sin adelantar la ronda, `endRound` rechazado, rondas saltadas registradas, pausa y reanudación hasta la próxima medianoche, fin a las 00:00 de la fecha final con ranking y fechas finales no válidas.
+- Partida diaria con reloj simulado (`ctx.now_`): sala por defecto hasta el 15 de diciembre (12 rondas el 3 de diciembre), inicio con un solo país, cierre a medianoche de Bogotá, ONU de 18:00 a 23:00 y resumen con Asamblea de 23:00 a 24:00 (los días sin ONU la ronda siguiente empieza a medianoche), Terminar ronda y votos completos sin adelantar la ronda, `endRound` rechazado, rondas saltadas registradas, pausa y reanudación hasta la próxima medianoche, fin a las 00:00 de la fecha final con ranking y fechas finales no válidas.
 - El modo continuo antiguo sigue cargando y avanzando.
 
 ## Interfaz

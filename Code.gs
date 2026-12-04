@@ -18,6 +18,7 @@ const CHUNK = 90000;
 const DEFAULT_TIME_ZONE = 'America/Bogota';
 const DAILY_MAX_ROUNDS = 60;
 const DAILY_UN_HOURS = 6;
+const DAILY_SUMMARY_HOURS = 1;
 const DAILY_DEFAULT_DAYS = 14;
 const RESOURCE_KEYS = ['water', 'food', 'shelter'];
 const TRADE_KEYS = ['water', 'food', 'shelter', 'energy', 'seeds'];
@@ -333,6 +334,14 @@ function setDailyDeadlines_(s) {
   s.dayEndsAt=dayEnd;
   s.roundEndsAt=unRound_(s)?Math.max(t,dayEnd-DAILY_UN_HOURS*3600000):dayEnd;
 }
+// Cierre de la ONU en la partida diaria: DAILY_SUMMARY_HOURS antes de medianoche (23:00) para dejar ver el cierre
+// y usar la Asamblea; si la sesión abre más tarde, vota hasta medianoche. Nunca antes de ahora.
+function dailyUnEndsAt_(s) {
+  const t=now_(),dayEnd=s.dayEndsAt||t,close=dayEnd-DAILY_SUMMARY_HOURS*3600000;
+  return Math.max(t,t<close?close:dayEnd);
+}
+// Una ONU recién cerrada en la ronda actual (sus resultados se pueden repetir con la Asamblea).
+function unClosedThisRound_(s) { return !!s.unBackup&&!!s.un&&!s.un.active&&s.un.openedRound===s.round; }
 // Número de ronda del día de hoy (día 1 = día de inicio), nunca menor que la ronda siguiente.
 function nextDailyRound_(s) {
   const day=s.startDate?daysBetween_(s.startDate,localDate_(now_(),roomTimeZone_(s)))+1:0;
@@ -909,7 +918,7 @@ function publicState_(s,viewerId) {
   const result=s.result?copy_(s.result):null;
   return {
     code:s.code,version:s.version,phase:s.phase,round:s.round,totalRounds:s.totalRounds,mode:s.mode,
-    roundEndsAt:s.roundEndsAt||0,dayEndsAt:s.dayEndsAt||0,gameEndsAt:s.gameEndsAt||0,startDate:s.startDate||'',
+    roundEndsAt:s.roundEndsAt||0,summaryEndsAt:s.summaryEndsAt||0,dayEndsAt:s.dayEndsAt||0,gameEndsAt:s.gameEndsAt||0,startDate:s.startDate||'',
     paused:!!s.paused,crisis:canReal?s.crisis:null,
     crisisOfficial:s.round>=4&&!canReal?Math.max(0,s.crisis-15):s.crisis,
     isHost:!!me.isHost,config:copy_(s.config),own:own,players:publicPlayers_(s).map(function(p){return publicPlayer_(s,p);}),globalResources:globalResources_(s),
@@ -918,7 +927,7 @@ function publicState_(s,viewerId) {
     catastrophe:publicCatastrophe_(s),market:marketFor_(s),readyCount:readyCount_(s),
     logs:s.logs.slice(0,100).map(function(l){return copy_(l);}),
     notifications:s.notifs.filter(function(n){return n.audience==='all'||n.audience===me.id;}).slice(0,60).map(function(n){return {id:n.id,time:n.time,round:n.round,kind:n.kind,message:n.message};}),
-    summary:s.summary?copy_(s.summary):null,result:result
+    summary:s.summary?copy_(s.summary):null,lastSummary:s.lastSummary?copy_(s.lastSummary):null,result:result
   };
 }
 
@@ -1150,7 +1159,7 @@ function openUN_(s,extraordinary,chosenMotion) {
   agenda.forEach(function(m){m.vetoed=false;});
   s.unSeq=(s.unSeq||0)+1;
   s.phase='un';
-  s.un={id:'un'+s.unSeq,active:true,extraordinary:!!extraordinary,agenda:agenda,endsAt:isDaily_(s)?(s.dayEndsAt||now_()):now_()+unDuration_(s),votes:{},results:[],openedRound:s.round};
+  s.un={id:'un'+s.unSeq,active:true,extraordinary:!!extraordinary,agenda:agenda,endsAt:isDaily_(s)?dailyUnEndsAt_(s):now_()+unDuration_(s),votes:{},results:[],openedRound:s.round};
   prefillAbsentVotes_(s);
   notifyAll_(s,'Se abre una sesión '+(extraordinary?'extraordinaria ':'')+'de la ONU con 3 mociones. Vota antes del cierre.','un');
   addLog_(s,'Se abre la ONU: '+agenda.map(function(m){return m.name;}).join(', ')+'.','un');
@@ -1321,10 +1330,13 @@ function closeRound_(s) {
   notifyAll_(s,'Cierre de la ronda '+closedRound+'. El resumen ya está disponible.','round');
   const global=checkGlobalCollapse_(s);
   if(global){finishGame_(s,'Colapso global');return;}
+  // Partida diaria: tras una ONU el cierre queda visible hasta medianoche (ventana de la Asamblea); si no, la ronda
+  // siguiente empieza al momento y la partida termina al llegar la fecha final.
+  const dailyWindow=isDaily_(s)&&unClosedThisRound_(s)&&now_()<(s.dayEndsAt||0);
   if(isDaily_(s)) {
-    if((s.gameEndsAt&&now_()>=s.gameEndsAt)||nextDailyRound_(s)>s.totalRounds){finishGame_(s,'Final de la fecha prevista');return;}
+    if(!dailyWindow&&((s.gameEndsAt&&now_()>=s.gameEndsAt)||nextDailyRound_(s)>s.totalRounds)){finishGame_(s,'Final de la fecha prevista');return;}
   } else if(closedRound>=s.totalRounds){finishGame_(s,'Final de las rondas previstas');return;}
-  s.phase='summary';s.summaryEndsAt=now_()+summaryDuration_(s);
+  s.phase='summary';s.summaryEndsAt=dailyWindow?s.dayEndsAt:now_()+summaryDuration_(s);
   s.players.forEach(function(p){p.ready=false;});
   s.globalMods.quotaProtected={};
 }
@@ -1652,7 +1664,8 @@ function repeatAssembly_(s,p) {
   const actor=player_(s,p.id);if(!actor)throw new Error('El país que convoca la Asamblea ya no está disponible.');
   actor.usedAbilities.assembly=true;
   s.phase='un';s.summary=null;s.summaryEndsAt=0;
-  s.un={id:s.un.id,active:true,extraordinary:!!s.un.extraordinary,agenda:backup.agenda,endsAt:now_()+unDuration_(s),votes:{},results:[],openedRound:backup.openedRound};
+  // En la partida diaria la votación repetida cierra a medianoche, junto con la ronda.
+  s.un={id:s.un.id,active:true,extraordinary:!!s.un.extraordinary,agenda:backup.agenda,endsAt:isDaily_(s)?Math.max(now_(),s.dayEndsAt||0):now_()+unDuration_(s),votes:{},results:[],openedRound:backup.openedRound};
   s.unBackup=null;
   s.players.forEach(function(x){x.ready=false;});
   prefillAbsentVotes_(s);
@@ -1736,7 +1749,7 @@ function togglePause_(s,wanted) {
   if(pause){s.paused=true;s.pausedAt=now_();notifyAll_(s,'El anfitrión pausó el reloj.','system');}
   else if(isDaily_(s)) {
     // La partida diaria sigue el calendario: al reanudar, la ronda vuelve a cerrar en la próxima medianoche.
-    setDailyDeadlines_(s);if(s.phase==='un'&&s.un)s.un.endsAt=s.dayEndsAt;
+    setDailyDeadlines_(s);if(s.phase==='un'&&s.un)s.un.endsAt=dailyUnEndsAt_(s);
     s.paused=false;s.pausedAt=0;notifyAll_(s,'El reloj se reanudó. La ronda cierra a medianoche.','system');
   }
   else {const elapsed=Math.max(0,now_()-(s.pausedAt||now_()));if(s.roundEndsAt)s.roundEndsAt+=elapsed;if(s.un&&s.un.endsAt)s.un.endsAt+=elapsed;if(s.summaryEndsAt)s.summaryEndsAt+=elapsed;s.paused=false;s.pausedAt=0;notifyAll_(s,'El reloj se reanudó.','system');}
