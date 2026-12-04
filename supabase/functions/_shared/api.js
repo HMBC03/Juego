@@ -7,7 +7,8 @@
  * Contrato del almacén (store). Todos los métodos son async. Los tiempos van en milisegundos epoch.
  *
  *   loadActive() -> {code, state, version, presence} | null
- *       La sala activa (como mucho una). presence = {playerId: msVistoPorÚltimaVez}.
+ *       La sala activa (como mucho una). presence = {playerId: msVistoPorÚltimaVez}. state es una copia propia
+ *       de quien llama (el almacén puede tener una caché, pero nunca entrega su objeto).
  *   createRoom(code, state, {nextDeadlineAt, snapshotReason}?) -> boolean
  *       Crea la sala activa con version = state.version. Si ya existe una fila inactiva con ese código,
  *       la reactiva con el nuevo estado (sus copias anteriores se conservan). Devuelve false si ya hay
@@ -22,7 +23,13 @@
  *   getSnapshot(id) -> {id, code, version, round, phase, reason, createdAt, state} | null
  *   closeActive(code) -> boolean
  *       Guarda una copia 'cerrada' y marca la sala como inactiva. Nunca borra filas.
- *   exportAll() -> {exportedAt, games: [...], snapshots: [...]}
+ *   replaceRoom(oldCode, code, state, {nextDeadlineAt, snapshotReason}?) -> boolean   (opcional)
+ *       closeActive(oldCode) + createRoom(code, ...) de forma atómica (restaurar o importar otra sala).
+ *       Devuelve false sin cambiar nada si oldCode ya no es la sala activa. Si el almacén no lo tiene,
+ *       la API usa closeActive y luego createRoom.
+ *   exportPage(afterId, limit) -> {exportedAt, games: [...], snapshots: [...], nextId}
+ *       Una página de la exportación: games solo en la primera (afterId 0) y hasta limit copias con
+ *       id > afterId, en orden de id. nextId es el afterId de la página siguiente o null al terminar.
  *
  * Política de copias (responsabilidad del almacén): una copia en cada commit/createRoom con snapshotReason
  * ('r<ronda>' al empezar ronda, 'fin', 'cerrada', 'restaurada', 'importada') y, además, como mucho una por
@@ -38,6 +45,9 @@ export const CRON_FUNCTIONS = ['tick'];
 export const ADMIN_FUNCTIONS = ['listBackups', 'restoreBackup', 'closeRoom', 'exportData', 'importState'];
 export const MAX_ATTEMPTS = 5;
 export const BUSY_MESSAGE = 'Hay mucho tráfico, inténtalo otra vez.';
+// exportData: copias por página (por defecto y máximo).
+export const EXPORT_PAGE_SIZE = 20;
+export const EXPORT_PAGE_MAX = 50;
 
 // Errores de programación (no de reglas): no se muestran al jugador tal cual.
 const INTERNAL_ERRORS = [TypeError, ReferenceError, RangeError, SyntaxError];
@@ -90,7 +100,8 @@ export function createApi(options) {
       return store.commit({ code: room.code, expectedVersion: room.version, version: write.version, state: write.state, nextDeadlineAt: write.nextDeadlineAt, snapshotReason: write.snapshotReason });
     }
     if (write.kind === 'replace' && room) {
-      // Restaurar o importar otra sala: la activa se cierra con copia y luego se activa la nueva.
+      // Restaurar o importar otra sala: la activa se cierra con copia y se activa la nueva en una sola operación.
+      if (typeof store.replaceRoom === 'function') return store.replaceRoom(room.code, write.code, write.state, extra);
       await store.closeActive(room.code);
     }
     return store.createRoom(write.code, write.state, extra);
@@ -147,8 +158,10 @@ export function createApi(options) {
       await store.closeActive(room.code);
       return { closed: true, code: room.code, message: 'Sala ' + room.code + ' cerrada. Se guardó una copia y ya se puede crear una sala nueva.' };
     },
-    async exportData() {
-      return store.exportAll();
+    async exportData(afterId, limit) {
+      // Una página por llamada (scripts/admin.js recorre las páginas): así la respuesta nunca crece con las copias.
+      const n = Math.max(1, Math.min(EXPORT_PAGE_MAX, Math.floor(Number(limit)) || EXPORT_PAGE_SIZE));
+      return store.exportPage(afterId == null || afterId === '' ? 0 : afterId, n);
     },
     async importState(stateJson) {
       let parsed = stateJson;

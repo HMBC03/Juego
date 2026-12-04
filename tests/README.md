@@ -22,7 +22,8 @@ El arnés ejecuta una partida real del nuevo modelo y comprueba:
 - Partida diaria con reloj simulado: sala por defecto hasta el 15 de diciembre (12 rondas el 3 de diciembre), inicio con un solo país, cierre a medianoche de Bogotá, ONU de 18:00 a 23:00 y resumen con Asamblea de 23:00 a 24:00 (los días sin ONU la ronda siguiente empieza a medianoche), Terminar ronda y votos completos sin adelantar la ronda, `endRound` rechazado, rondas saltadas registradas, pausa y reanudación hasta la próxima medianoche, fin a las 00:00 de la fecha final con ranking y fechas finales no válidas.
 - El modo continuo antiguo sigue cargando y avanzando.
 - Guardado por versión: los sondeos sin plazo vencido no guardan; el primero tras el plazo guarda una vez; `getGameState` con `knownVersion` actual responde `{unchanged:true}`; la presencia no sube la versión.
-- API y almacén: conflicto de versión reintentado sin perder mensajes de chat, error "Hay mucho tráfico" tras 5 conflictos, `tick()` sin clientes y sin escribir cuando no vence nada, copias `r<ronda>`, `fin`, `restaurada`, `cerrada`, `importada` y horarias (máximo 500), `restoreBackup` (la más reciente o una concreta, en pausa), `closeRoom` sin borrar datos, `exportData`, `importState` de un estado tipo Apps Script, y rechazo de las funciones protegidas sin secreto, con secreto erróneo o sin secreto configurado.
+- API y almacén: conflicto de versión reintentado sin perder mensajes de chat, error "Hay mucho tráfico" tras 5 conflictos, `tick()` sin clientes y sin escribir cuando no vence nada, copias `r<ronda>`, `fin`, `restaurada`, `cerrada`, `importada` y horarias (máximo 500), `restoreBackup` (la más reciente o una concreta, en pausa), `closeRoom` sin borrar datos, `exportData` por páginas (`exportData(afterId, límite)` con `nextId`, 20 copias por defecto y 50 como máximo, partidas solo en la primera página), `importState` de un estado tipo Apps Script, restaurar o importar otra sala con un solo `replaceRoom` (y cierre más creación si el almacén no lo tiene), y rechazo de las funciones protegidas sin secreto, con secreto erróneo o sin secreto configurado.
+- Tope de ofertas guardadas: al crear una oferta se conservan todas las vigentes (pendientes, aceptadas o con garantía retenida) y solo las 150 resueltas más recientes.
 
 ## Almacén de Supabase, SQL, HTTP y administración
 
@@ -32,10 +33,11 @@ npm run test:store
 
 `tests/store.test.js` no necesita red ni Supabase:
 
-- Revisa el texto de las migraciones SQL (RLS en las 4 tablas, permisos revocados, `search_path`, una sola sala activa, programador que lee los secretos de Vault y ningún secreto escrito).
-- Ejecuta `api.js` completo sobre `supabase-store.js` con un cliente `rpc` falso que imita las funciones `game_*` del SQL (crear, unirse, conflictos, `tick`, copias, cierre, importación y exportación por páginas).
+- Revisa el texto de las migraciones SQL (RLS en las 4 tablas, permisos revocados, `search_path`, una sola sala activa, programador que lee los secretos de Vault y ningún secreto escrito). De `*_game_hardening.sql` comprueba que es aditiva (sin `DROP`, `TRUNCATE`, `DELETE` ni reescritura de datos, sin redefinir funciones de `game_schema.sql`), que las funciones nuevas (`game_rev_`, `game_load_since`, `game_replace`) quedan solo para `service_role`, el disparador del sello `rev` y la retirada de permisos de `rls_auto_enable()`.
+- Ejecuta `api.js` completo sobre `supabase-store.js` con un cliente `rpc` falso que imita las funciones `game_*` del SQL (crear, unirse, conflictos, `tick`, copias, cierre, importación con `game_replace` y exportación por páginas).
+- Caché de estado: con `game_load_since` la sala sin cambios no se reenvía y cada carga devuelve una copia independiente; tras una escritura, o tras una restauración que reutiliza un número de versión antiguo, el sello nuevo obliga a recargar; sin la migración (`PGRST202` o `42883`) se usan `game_load` y `game_close` + `game_create`.
 - Prueba la capa HTTP de la función (CORS, límite de 64 KB, gzip, secretos por cabecera, cabecera `X-Game-Build`) y el lector de secretos de Vault.
-- Prueba `scripts/admin.js` contra un servidor local que usa la misma capa HTTP.
+- Prueba `scripts/admin.js` contra un servidor local que usa la misma capa HTTP: `backup` por páginas escrito por partes (y con la respuesta antigua de una sola vez, sin `nextId`), sin dejar archivo si falla una página, e `import` de un archivo de respaldo (la partida activa o `--snapshot <id>`).
 - Imprime la huella del código (`info: huella del código (X-Game-Build) = ...`) para compararla con la función desplegada.
 - Si `@electric-sql/pglite` estuviera instalado se probaría el SQL real; si no, lo indica con `skip: PGlite no instalado`. El SQL ya se verificó en el proyecto real con bloques que se deshacen al terminar.
 

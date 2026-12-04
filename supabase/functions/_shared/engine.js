@@ -17,6 +17,8 @@ const random_ = typeof deps.random === 'function' ? deps.random : function(){ re
 const uuid_ = typeof deps.uuid === 'function' ? deps.uuid : function(){ return globalThis.crypto.randomUUID(); };
 // Presencia: un jugador está en línea si se le vio en los últimos ONLINE_MS milisegundos.
 const ONLINE_MS = 120000;
+// Ofertas ya resueltas que se conservan en el estado (las vigentes nunca se descartan).
+const SETTLED_OFFERS_KEEP = 150;
 // Partida diaria: 1 ronda por día natural en la zona horaria de la sala, con cierre a medianoche.
 const DEFAULT_TIME_ZONE = deps.defaultTimeZone || 'America/Bogota';
 const DAILY_MAX_ROUNDS = 60;
@@ -1379,8 +1381,18 @@ function createOfferInternal_(s,p,input,skipCost) {
   if(kind==='pact'&&(!promise||!promise.motionId||['yes','no','abstain'].indexOf(promise.vote)<0))throw new Error('El pacto necesita motionId y vote.');
   s.offerSeq=(s.offerSeq||0)+1;
   const offer={id:'offer'+s.offerSeq+'_'+uuid_(),fromId:p.id,fromName:p.name,toId:to.id,toName:to.name,kind:kind,give:give,receive:receive,dueRound:dueRound,guarantee:guarantee,guaranteeHeld:false,promise:promise?{motionId:String(promise.motionId),vote:promise.vote}:null,note:String(input.note||'').trim().slice(0,180),status:'pending',createdRound:s.round,createdAt:now_()};
-  s.offers.unshift(offer);notify_(s,to.id,p.name+' te envió una oferta ('+kind+').','offer');
+  s.offers.unshift(offer);trimOffers_(s);notify_(s,to.id,p.name+' te envió una oferta ('+kind+').','offer');
   return offer;
+}
+// Las ofertas van de la más nueva a la más antigua. Para que el estado no crezca sin límite en semanas de juego,
+// se conservan todas las vigentes (pendientes, aceptadas o con garantía retenida) y solo las SETTLED_OFFERS_KEEP
+// resueltas más recientes (cumplidas, rechazadas, vencidas, canceladas, incumplidas o contraofertadas).
+function trimOffers_(s) {
+  let settled=0;
+  s.offers=s.offers.filter(function(o){
+    if(o.status==='pending'||o.status==='accepted'||o.guaranteeHeld)return true;
+    settled++;return settled<=SETTLED_OFFERS_KEEP;
+  });
 }
 function sanctionBlocks_(s,a,b) {
   const pa=player_(s,a),pb=player_(s,b);

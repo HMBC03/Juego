@@ -35,7 +35,7 @@ function createMemoryStore(options) {
   const presence = {};
   const onGames = opts.onGamesChange || (() => {});
   const onSnapshots = opts.onSnapshotsChange || (() => {});
-  const stats = { commits: 0, conflicts: 0, creates: 0, touches: 0, snapshots: 0 };
+  const stats = { commits: 0, conflicts: 0, creates: 0, touches: 0, snapshots: 0, replaces: 0 };
 
   const active = () => Object.values(data.games).find(g => g.active) || null;
   const newest = code => snapshots.filter(x => x.code === code).sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)[0] || null;
@@ -54,6 +54,22 @@ function createMemoryStore(options) {
     if (reason || !last || now() - last.createdAt >= every) addSnapshot(game, reason);
   }
   const meta = x => ({ id: x.id, code: x.code, version: x.version, round: x.round, phase: x.phase, reason: x.reason, createdAt: x.createdAt });
+  function activateGame(code, state, extra) {
+    const key = String(code);
+    const prev = data.games[key];
+    const t = now();
+    const g = { code: key, active: true, state: clone(state), version: int(state && state.version, 1), nextDeadlineAt: (extra && extra.nextDeadlineAt) || null, createdAt: prev ? prev.createdAt : t, updatedAt: t };
+    data.games[key] = g;
+    stats.creates++;
+    maybeSnapshot(g, extra && extra.snapshotReason);
+    return g;
+  }
+  function closeGame(g) {
+    addSnapshot(g, 'cerrada');
+    g.active = false;
+    g.nextDeadlineAt = null;
+    g.updatedAt = now();
+  }
 
   return {
     stats,
@@ -66,13 +82,7 @@ function createMemoryStore(options) {
     },
     async createRoom(code, state, extra) {
       if (active()) return false;
-      const key = String(code);
-      const prev = data.games[key];
-      const t = now();
-      const g = { code: key, active: true, state: clone(state), version: int(state && state.version, 1), nextDeadlineAt: (extra && extra.nextDeadlineAt) || null, createdAt: prev ? prev.createdAt : t, updatedAt: t };
-      data.games[key] = g;
-      stats.creates++;
-      maybeSnapshot(g, extra && extra.snapshotReason);
+      activateGame(code, state, extra);
       onGames();
       return true;
     },
@@ -106,15 +116,32 @@ function createMemoryStore(options) {
     async closeActive(code) {
       const g = data.games[String(code)];
       if (!g || !g.active) return false;
-      addSnapshot(g, 'cerrada');
-      g.active = false;
-      g.nextDeadlineAt = null;
-      g.updatedAt = now();
+      closeGame(g);
       onGames();
       return true;
     },
-    async exportAll() {
-      return { exportedAt: new Date(now()).toISOString(), games: clone(Object.values(data.games)), snapshots: clone(snapshots) };
+    // Cierre y activación en un solo paso: el archivo de partidas se escribe una sola vez (escritura atómica).
+    async replaceRoom(oldCode, code, state, extra) {
+      const old = data.games[String(oldCode)];
+      if (!old || !old.active) return false;
+      const others = Object.values(data.games).some(g => g.active && g !== old);
+      if (others) return false;
+      closeGame(old);
+      activateGame(code, state, extra);
+      stats.replaces++;
+      onGames();
+      return true;
+    },
+    async exportPage(afterId, limit) {
+      const after = Math.max(0, int(afterId, 0));
+      const n = Math.max(1, int(limit, 20));
+      const page = snapshots.filter(x => x.id > after).sort((a, b) => a.id - b.id).slice(0, n);
+      return {
+        exportedAt: new Date(now()).toISOString(),
+        games: after === 0 ? clone(Object.values(data.games)) : [],
+        snapshots: clone(page),
+        nextId: page.length === n ? page[page.length - 1].id : null
+      };
     }
   };
 }

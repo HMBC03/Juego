@@ -12,12 +12,26 @@
  *   node scripts/admin.js list [cantidad]               Lista las copias de la sala activa
  *   node scripts/admin.js restore [idCopia]             Restaura una copia (la más reciente si no se indica)
  *   node scripts/admin.js close                         Cierra la sala activa (guarda copia, no borra nada)
- *   node scripts/admin.js import <archivo.json>         Importa un estado (por ejemplo '2080 · estado.json' de Apps Script)
+ *   node scripts/admin.js import <archivo.json> [--snapshot id]
+ *       Importa un estado (por ejemplo '2080 · estado.json' de Apps Script) o un archivo de respaldo de 'backup'
+ *       (de este se toma la copia --snapshot, o si no la partida activa, o si no la última modificada).
+ *
+ * Archivo de respaldo (JSON):
+ *   {"exportedAt": "<fecha ISO>",
+ *    "games": [{code, active, state, version, nextDeadlineAt, createdAt, updatedAt}, ...],
+ *    "snapshots": [{id, code, version, round, phase, reason, createdAt, state}, ...]}   (en orden de id)
+ *   Los tiempos van en milisegundos epoch. Se descarga por páginas de BACKUP_PAGE_SIZE copias
+ *   (exportData(afterId, límite) -> {exportedAt, games, snapshots, nextId}) y se escribe por partes,
+ *   así no hace falta tener todo en memoria. También funciona con la función anterior, que devolvía todo
+ *   en una sola respuesta sin nextId.
  */
 const fs = require('fs');
 const path = require('path');
+const { once } = require('events');
 
 const ROOT = path.join(__dirname, '..');
+const BACKUP_PAGE_SIZE = 20;
+const MAX_BACKUP_PAGES = 100000;
 
 function parseEnvFile(text) {
   const out = {};
@@ -74,18 +88,78 @@ function optionValue(args, name) {
   return i >= 0 ? args[i + 1] : undefined;
 }
 
+// Escribe el respaldo por páginas (exportData(afterId, BACKUP_PAGE_SIZE)) en <out>.part y lo renombra al
+// terminar, así un respaldo cortado nunca reemplaza a uno completo. En memoria solo hay una página a la vez.
+// Si la función desplegada es anterior (exportData sin nextId devuelve todo de una vez), se guarda igual.
+async function backup(config, out, pageSize) {
+  const size = Math.max(1, Math.floor(Number(pageSize)) || BACKUP_PAGE_SIZE);
+  const target = path.resolve(out);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  let page = await call(config, 'exportData', [0, size]);
+  if (!page || typeof page !== 'object' || !Array.isArray(page.games)) throw new Error('La exportación no devolvió partidas.');
+  const tmp = target + '.part';
+  const stream = fs.createWriteStream(tmp, { encoding: 'utf8' });
+  let streamError = null;
+  stream.on('error', e => { streamError = e; });
+  const write = async text => {
+    if (streamError) throw streamError;
+    if (!stream.write(text)) await once(stream, 'drain');
+  };
+  const counts = { games: page.games.length, snapshots: 0 };
+  try {
+    await write('{"exportedAt":' + JSON.stringify(page.exportedAt || new Date().toISOString()) + ',\n"games":[\n' + page.games.map(g => JSON.stringify(g)).join(',\n') + '\n],\n"snapshots":[\n');
+    let after = 0;
+    for (let n = 0; n < MAX_BACKUP_PAGES; n++) {
+      for (const s of Array.isArray(page.snapshots) ? page.snapshots : []) {
+        await write((counts.snapshots ? ',\n' : '') + JSON.stringify(s));
+        counts.snapshots++;
+      }
+      if (page.nextId === undefined || page.nextId === null) break;
+      const next = Number(page.nextId);
+      if (!Number.isFinite(next) || next <= after) throw new Error('La exportación no avanza (página ' + next + ').');
+      after = next;
+      page = await call(config, 'exportData', [after, size]);
+    }
+    await write('\n]}\n');
+    stream.end();
+    await once(stream, 'close');
+    if (streamError) throw streamError;
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    stream.destroy();
+    try { fs.rmSync(tmp, { force: true }); } catch (x) { /* nada */ }
+    throw e;
+  }
+  return counts;
+}
+
+function isBackupFile(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value.players) && (Array.isArray(value.games) || Array.isArray(value.snapshots));
+}
+
+// Estado a importar desde un archivo de respaldo: la copia indicada, o la partida activa, o la última modificada.
+function pickFromBackup(data, snapshotId) {
+  if (snapshotId !== undefined) {
+    const snap = (data.snapshots || []).find(x => x && String(x.id) === String(snapshotId));
+    return snap && snap.state ? { state: snap.state, label: 'la copia #' + snap.id + ' (sala ' + snap.code + ', ronda ' + snap.round + ')' } : null;
+  }
+  const games = (data.games || []).filter(g => g && g.state);
+  const game = games.find(g => g.active) || games.slice().sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))[0];
+  return game ? { state: game.state, label: 'la partida ' + game.code + (game.active ? ' (la que estaba activa)' : ' (la última modificada)') } : null;
+}
+
 const HELP = [
   'Uso: node scripts/admin.js <comando>',
   '  backup [--out archivo.json]  Descarga todas las partidas y copias a backups/',
   '  list [cantidad]              Lista las copias de la sala activa',
   '  restore [idCopia]            Restaura una copia (la más reciente si no se indica)',
   '  close                        Cierra la sala activa (guarda copia, no borra nada)',
-  '  import <archivo.json>        Importa un estado de partida (por ejemplo el de Apps Script)',
+  '  import <archivo.json> [--snapshot id]  Importa un estado de partida (por ejemplo el de Apps Script) o un respaldo de backup',
   '',
   'Configura GAME_API_URL y GAME_ADMIN_SECRET en el entorno o en el archivo .env (ver .env.example).'
 ].join('\n');
 
-// options (para las pruebas): env, envFile, log, error. Devuelve el código de salida.
+// options (para las pruebas): env, envFile, log, error, backupPageSize. Devuelve el código de salida.
 async function main(argv, options) {
   const opts = options || {};
   const log = opts.log || console.log;
@@ -111,12 +185,10 @@ async function run(argv, opts, log, error) {
   }
 
   if (command === 'backup') {
-    const data = await call(config, 'exportData', []);
     const out = optionValue(rest, '--out') || path.join(ROOT, 'backups', 'backup-' + stamp(new Date()) + '.json');
-    fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
-    fs.writeFileSync(out, JSON.stringify(data, null, 1), 'utf8');
+    const counts = await backup(config, out, opts.backupPageSize);
     const kb = Math.round(fs.statSync(out).size / 1024);
-    log('Respaldo guardado en ' + out + ' (' + (data.games || []).length + ' partidas, ' + (data.snapshots || []).length + ' copias, ' + kb + ' KB).');
+    log('Respaldo guardado en ' + out + ' (' + counts.games + ' partidas, ' + counts.snapshots + ' copias, ' + kb + ' KB).');
     return 0;
   }
   if (command === 'list') {
@@ -142,8 +214,15 @@ async function run(argv, opts, log, error) {
     let text;
     try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); }
     catch (e) { error('No se pudo leer ' + file + '.'); return 1; }
-    try { JSON.parse(text); }
+    let parsed;
+    try { parsed = JSON.parse(text); }
     catch (e) { error('El archivo ' + file + ' no es un JSON válido.'); return 1; }
+    if (isBackupFile(parsed)) {
+      const picked = pickFromBackup(parsed, optionValue(rest, '--snapshot'));
+      if (!picked) { error('El respaldo no tiene ' + (optionValue(rest, '--snapshot') ? 'la copia #' + optionValue(rest, '--snapshot') : 'ninguna partida') + '.'); return 1; }
+      log('Del respaldo se importa ' + picked.label + '.');
+      text = JSON.stringify(picked.state);
+    }
     const result = await call(config, 'importState', [text]);
     log(result.message || 'Partida importada.');
     log('La partida queda en pausa: el anfitrión debe reanudarla desde el juego.');

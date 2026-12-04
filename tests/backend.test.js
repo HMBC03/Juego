@@ -319,6 +319,22 @@ let repeats = 0;
 for (let i = 0; i < 40; i++) { const prev = world.catastrophe && world.catastrophe.id; world.round++; world.players.forEach(p => { p.water = 30; p.food = 30; p.shelter = 30; p.population = 10; p.trust = 6; }); ctx.applyCatastrophe_(world); if (world.catastrophe.id === prev) repeats++; }
 assert(repeats === 0, 'catastrophes never repeat in consecutive weeks');
 
+// Tope de ofertas guardadas: las vigentes nunca se descartan; de las resueltas quedan las 150 más recientes.
+const beforeTrim = raw();
+s2 = raw();
+const SETTLED = ['completed', 'rejected', 'expired', 'cancelled', 'broken', 'countered'];
+const settledOffers = Array.from({ length: 400 }, (_, i) => ({ id: 'offer-resuelta-' + i, fromId: P.id, fromName: 'P', toId: F.id, toName: 'F', kind: 'immediate', give: { water: 1 }, receive: {}, dueRound: 1, guarantee: 0, guaranteeHeld: false, status: SETTLED[i % SETTLED.length], createdRound: 1 }));
+const oldPending = { id: 'offer-vieja-pendiente', fromId: F.id, fromName: 'F', toId: P.id, toName: 'P', kind: 'deferred', give: { water: 1 }, receive: {}, dueRound: s2.round + 1, guarantee: 0, guaranteeHeld: false, status: 'pending', createdRound: s2.round };
+const oldPact = { id: 'offer-vieja-pacto', fromId: P.id, fromName: 'P', toId: F.id, toName: 'F', kind: 'pact', give: {}, receive: {}, dueRound: s2.round, guarantee: 1, guaranteeHeld: true, status: 'accepted', promise: { motionId: 'audit', vote: 'yes' }, createdRound: s2.round };
+s2.offers = settledOffers.concat([oldPending, oldPact]);
+saveRaw(s2);
+const trimmedOffer = play(P, 'offerCreate', { toId: F.id, type: 'immediate', give: { water: 1 }, receive: { food: 1 } }).offers[0];
+s2 = raw();
+const keptSettled = s2.offers.filter(o => SETTLED.includes(o.status));
+assert(s2.offers[0].id === trimmedOffer.id && keptSettled.length === 150 && keptSettled.every((o, i) => o.id === 'offer-resuelta-' + i), 'creating an offer keeps only the 150 newest settled offers');
+assert(s2.offers.some(o => o.id === 'offer-vieja-pendiente') && s2.offers.some(o => o.id === 'offer-vieja-pacto' && o.guaranteeHeld) && s2.offers.length === 153, 'pending and accepted offers (and held guarantees) are never dropped');
+saveRaw(beforeTrim);
+
 // Confianza negociable.
 s2 = raw();
 [P, F].forEach(who => { const p = rawPlayer(s2, who); p.trustFromDeals = 2; p.marketBonusRound = s2.round; p.trust = 6; });
@@ -746,7 +762,13 @@ assert(newest.snapshotId === newestBefore.id && newestBefore.reason === 'restaur
 assert(row.state.paused && !row.state.chats.some(c => c.text === 'Después de restaurar'), 'the restored newest snapshot is paused until the host resumes');
 
 const exported = await ok('exportData', [], ADMIN);
-assert(exported.games.length === 1 && exported.snapshots.length === memStore.snapshots.length && exported.games[0].state.players.length === 2, 'exportData returns every game and snapshot');
+assert(exported.games.length === 1 && exported.snapshots.length === Math.min(20, memStore.snapshots.length) && exported.games[0].state.players.length === 2 && 'nextId' in exported, 'exportData() returns the games and the first page of snapshots with nextId');
+const pages = [await ok('exportData', [0, 3], ADMIN)];
+while (pages[pages.length - 1].nextId != null && pages.length < 1000) pages.push(await ok('exportData', [pages[pages.length - 1].nextId, 3], ADMIN));
+const pagedIds = pages.flatMap(p => p.snapshots.map(x => x.id));
+assert(pages.length > 1 && pages.slice(0, -1).every(p => p.snapshots.length === 3 && p.nextId === p.snapshots[2].id) && pages[pages.length - 1].nextId === null, 'exportData(afterId, 3) returns pages of 3 snapshots linked by nextId');
+assert(pagedIds.length === memStore.snapshots.length && new Set(pagedIds).size === pagedIds.length && pages[0].games.length === 1 && pages.slice(1).every(p => p.games.length === 0), 'exportData pages cover every snapshot once and only the first page carries the games');
+assert((await ok('exportData', [0, 500], ADMIN)).snapshots.length === Math.min(50, memStore.snapshots.length), 'exportData caps a page at 50 snapshots');
 
 const closed = await ok('closeRoom', [], ADMIN);
 assert(closed.closed && !(await ok('getRoomInfo', [])).active && memStore.data.games[made.code] && memStore.data.games[made.code].active === false, 'closeRoom marks the room inactive and keeps its row');
@@ -761,13 +783,33 @@ appsScriptState.code = '135790'; appsScriptState.version = 37; appsScriptState.p
 delete appsScriptState.catastrophe;
 await rejects(api.handle({ fn: 'importState', args: ['{"no":"es una partida"}'], auth: ADMIN }), 'estado de partida', 'importState rejects JSON that is not a game state');
 await rejects(api.handle({ fn: 'importState', args: ['no es json'], auth: ADMIN }), 'JSON', 'importState rejects invalid JSON');
+const replacesBefore = memStore.stats.replaces;
+const realClose = memStore.closeActive;
+let separateCloses = 0;
+memStore.closeActive = async function (code) { separateCloses++; return realClose.call(this, code); };
 const imported = await ok('importState', [JSON.stringify(appsScriptState)], ADMIN);
+memStore.closeActive = realClose;
+assert(memStore.stats.replaces === replacesBefore + 1 && separateCloses === 0, 'importState replaces the active room with a single replaceRoom call');
 row = await memStore.loadActive();
 assert(imported.code === '135790' && row.code === '135790' && row.version === 38 && row.state.paused, 'importState activates the imported game paused with a higher version');
 assert(memStore.data.games[second.code].active === false && memStore.snapshots.some(x => x.code === second.code && x.reason === 'cerrada'), 'importState closes the previous active room with a snapshot first');
 assert(memStore.snapshots[memStore.snapshots.length - 1].reason === 'importada' && row.state.catastrophe === null, 'the import is normalized and stored with an importada snapshot');
 const importedHost = row.state.players.find(p => p.isHost);
 assert((await ok('getGameState', ['135790', importedHost.id, String(importedHost.pin)])).paused, 'imported players keep their PINs');
+
+// Restaurar la copia de otra sala también usa un solo replaceRoom.
+const otherRoomSnap = (await memStore.listSnapshots(made.code, 1))[0];
+const replacesBeforeRestore = memStore.stats.replaces;
+await ok('restoreBackup', [otherRoomSnap.id], ADMIN);
+row = await memStore.loadActive();
+assert(row.code === made.code && memStore.stats.replaces === replacesBeforeRestore + 1 && memStore.data.games['135790'].active === false && memStore.snapshots.some(x => x.code === '135790' && x.reason === 'cerrada'), 'restoring a snapshot of another room replaces the active room in one step');
+assert(!(await memStore.replaceRoom('135790', '135791', { code: '135791', version: 1, players: [] }, {})) && !memStore.data.games['135791'] && (await memStore.loadActive()).code === made.code, 'replaceRoom returns false and changes nothing when the old room is not active');
+// Un almacén sin replaceRoom sigue funcionando: la API cierra y luego crea.
+const legacyStore = Object.assign({}, memStore);
+delete legacyStore.replaceRoom;
+const legacyApi = createApi({ store: legacyStore, engineDeps, secrets, sleep: async () => {} });
+const viaLegacy = await legacyApi.handle({ fn: 'importState', args: [JSON.stringify(appsScriptState)], auth: ADMIN });
+assert(viaLegacy.ok && (await memStore.loadActive()).code === '135790' && memStore.stats.replaces === replacesBeforeRestore + 1 && memStore.data.games[made.code].active === false, 'a store without replaceRoom falls back to closeActive + createRoom');
 
 // Copias: como máximo 500 por sala.
 const pruneStore = createMemoryStore({ now: () => apiClock });

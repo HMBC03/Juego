@@ -87,7 +87,7 @@ function kb(n) { return (n / 1024).toFixed(1) + ' KB'; }
   const r3 = await measure('Ronda 3');
   const versions = (await store.loadActive()).version;
   console.log('Versiones guardadas hasta la ronda 3: ' + versions + ' (unas ' + Math.round((versions - PLAYERS) / 3) + ' por ronda)');
-  // Chat (300), registro (150) y avisos (150) tienen tope: a partir de unas rondas el tamaño se estabiliza.
+  // Chat (300), registro (150), avisos (150) y ofertas resueltas (150) tienen tope: a partir de unas rondas el tamaño se estabiliza.
   for (let day = 3; day <= 9; day++) {
     const room = await store.loadActive();
     if (!room || room.state.phase === 'finished') break;
