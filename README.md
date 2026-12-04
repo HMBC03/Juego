@@ -13,7 +13,7 @@ Juego web multijugador de supervivencia climática y negociación para Google Ap
 - Sesiones de la ONU explicadas: cada moción muestra qué se vota, el debate a favor y en contra, qué pasa si se aprueba o se rechaza, qué ganas si votas Sí y qué te cuesta, además de las reglas de decisión.
 - La confianza es un recurso visible en la franja superior (con la parte bloqueada en garantías) y se puede avalar en los tratos (máximo 2 por lado).
 - Compositor de trueque con columnas Tú entregas / Tú recibes, controles + y −, ficha del socio, tipos de trato explicados, frase de resumen, insignia de Demanda de la semana y contador de 5 ofertas activas.
-- Sesión continua por defecto (6 a 48 horas por ronda) con el botón Terminar ronda, el contador de países vivos que ya terminaron, el plazo con fecha y hora y la opción Seguir jugando.
+- Partida diaria por defecto: el anfitrión elige la fecha final (por defecto el próximo 15 de diciembre), se juega 1 ronda por día y cada ronda cambia sola a medianoche (hora de Bogotá); la partida termina a las 24:00 del día anterior a la fecha final y muestra el ranking global. Terminar ronda solo avisa a los demás que ya terminaste por hoy. El modo En vivo (minutos por ronda) queda para pruebas rápidas.
 - Banner y aviso de la Catástrofe de la semana con historia, base real, efecto, cómo protegerte, recurso escaso e impacto en tu país.
 - Vista Misión (como los Objetivos de Age of Empires): lista de condiciones con progreso actual frente a meta, puntos y consejos; se presenta al empezar la partida.
 - Población limitada por refugios (2 plazas por refugio): barra con marca de capacidad, proyección del próximo cierre, aviso de hacinamiento y sugerencia de construir.
@@ -47,7 +47,7 @@ http://127.0.0.1:3000
 2. Comparte el código de 6 dígitos que aparece en el lobby.
 3. Abre otras dos ventanas de incógnito o navegadores distintos.
 4. En cada una, elige **Unirse a una sala** e ingresa con el código, un nombre, un PIN personal y un rol libre.
-5. Cuando haya al menos 3 países, el anfitrión pulsa **Comenzar partida** en la primera ventana.
+5. El anfitrión pulsa **Comenzar partida** en la primera ventana. No hay mínimo de países: se puede empezar incluso con uno solo.
 
 El juego admite una sola sala por despliegue. Mientras exista, la pantalla de inicio muestra su código (botón **Usar este código**) y bloquea **Crear sala**, así nadie queda fuera aunque haya perdido el código. La sesión se guarda por navegador; para retomar un país desde cualquier dispositivo basta con el código, el mismo nombre y el mismo PIN (el rol solo se elige la primera vez). El anfitrión también juega y no puede consultar las reservas privadas de otros países.
 
@@ -134,4 +134,4 @@ Medir antes del 10 de diciembre (no se puede medir en local, el Drive simulado e
 2. En el editor ejecuta `medirGuardado`: guarda el estado 10 veces y registra la media y el máximo en milisegundos.
 3. Si la media pasa de ~1000 ms, las acciones de 20 jugadores en un pico de negociación pueden superar la espera de 10 s del bloqueo y fallar (el jugador ve el error y no se guarda nada). En ese caso hay que espaciar los guardados del chat o subir la espera del bloqueo de `gameAction`. Si queda por debajo, no hace falta cambiar nada.
 
-Las salas nuevas usan por defecto la sesión continua (24 horas por ronda); para rondas de 20 a 30 minutos, el anfitrión elige el modo en vivo y los minutos por ronda en el lobby.
+Las salas nuevas usan por defecto la partida diaria (1 ronda por día hasta la fecha final, cierre a medianoche en America/Bogota, como máximo 60 días); para rondas de 20 a 30 minutos, el anfitrión elige el modo en vivo, las rondas y los minutos por ronda en el lobby.

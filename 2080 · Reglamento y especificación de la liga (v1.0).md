@@ -55,7 +55,7 @@ Un único grupo con todos los jugadores conectados (16 a 20). No hay reagrupaci�
 | ONU | 20 minutos | Entre la ronda 1 y la 2: debate y votación secreta de 3 mociones |
 | Cierre | 10 minutos | Resumen, puntaje de la sesión y ranking final |
 
-Cada ronda cierra cuando todos los países vivos pulsan Terminar ronda; en sesión continua el reloj de 24 horas es solo un respaldo.
+En la partida diaria (modo por defecto) cada ronda cierra sola a medianoche (hora de Bogotá) y Terminar ronda solo avisa que ya terminaste por hoy; en el modo en vivo la ronda cierra cuando todos los países vivos pulsan Terminar ronda o al vencer el plazo.
 
 ## 3. Reglas del juego
 
@@ -65,8 +65,8 @@ Cada regla lleva un código R-3.x y cita entre paréntesis los parámetros P-xx 
 
 - **R-3.1 Estado del país.** Cada país tiene población, agua, alimentos, refugios, confianza (0 a 10) y tecnología (0 a 5). Los valores iniciales son P-08 a P-13 y cada rol los modifica según la tabla de la sección 3.4.
 - **R-3.2 Visibilidad.** Son públicos la población, la confianza, la tecnología, el rol y los contadores de tratos. Son privados el agua, los alimentos y los refugios exactos; los demás solo ven un nivel (Crítico, Bajo, Estable o Alto).
-- **R-3.3 Fases de la ronda.** Cada ronda es una semana del año 2080. (1) Evento propio y catástrofe semanal, que se omiten en la ronda 1 (semana de calma); (2) pronóstico del evento de la ronda siguiente; (3) ventana de acción, con trueque, chat y habilidades; (4) cierre automático. Cada jugador pulsa **Terminar ronda** cuando acabe; la ronda cierra en cuanto todos los países vivos (no colapsados ni expulsados) la terminan. Los países abandonados, en piloto automático, cuentan como terminados para que un ausente no bloquee al resto. P-06 solo es un respaldo de tiempo. El resumen de cierre también avanza en cuanto todos los vivos pulsan Terminar ronda.
-- **R-3.3b Sesión continua.** El modo por defecto es la sesión continua (P-06b): cada ronda dura hasta 24 horas (rango de 6 a 48) y se puede jugar a cualquier hora. El modo en vivo sigue disponible para sesiones presenciales. En producción, un activador de tiempo ejecuta `tick()` cada 5 minutos y cierra la fase vencida aunque nadie tenga la partida abierta; se instala una vez ejecutando `installTicker()` desde el editor de Apps Script.
+- **R-3.3 Fases de la ronda.** Cada ronda es una semana del año 2080. (1) Evento propio y catástrofe semanal, que se omiten en la ronda 1 (semana de calma); (2) pronóstico del evento de la ronda siguiente; (3) ventana de acción, con trueque, chat y habilidades; (4) cierre automático. Cada jugador pulsa **Terminar ronda** cuando acabe; la ronda cierra en cuanto todos los países vivos (no colapsados ni expulsados) la terminan. Los países abandonados, en piloto automático, cuentan como terminados para que un ausente no bloquee al resto. P-06 solo es un respaldo de tiempo. El resumen de cierre también avanza en cuanto todos los vivos pulsan Terminar ronda. Esto vale para los modos en vivo y continuo; en la partida diaria (R-3.3b) Terminar ronda no adelanta la ronda.
+- **R-3.3b Partida diaria.** El modo por defecto es la partida diaria (P-06b): el anfitrión elige una fecha final (por defecto el próximo 15 de diciembre, como máximo 60 días después de hoy) y se juega 1 ronda por día natural en la zona horaria de la sala (America/Bogota). La ronda N es el día N contado desde el día de inicio y cada ronda cierra sola a medianoche; la partida termina a las 00:00 de la fecha final (para el 15 de diciembre, el 14 a las 24:00) y se muestra el ranking global. El número de rondas se calcula con las fechas al comenzar. En los días de ONU la ventana de acción termina a las 18:00 y la ONU vota de 18:00 a 24:00. **Terminar ronda** solo avisa a los demás que ya terminaste por hoy y el anfitrión no puede cerrar la ronda antes; si pausa y reanuda, el plazo vuelve a ser la próxima medianoche. Si el activador falla y pasan días sin cierre, la ronda salta al día del calendario y queda registrado en las noticias. El modo en vivo (minutos por ronda) sigue disponible para pruebas rápidas. En producción, un activador de tiempo ejecuta `tick()` cada minuto y cierra la fase vencida aunque nadie tenga la partida abierta; se instala una vez ejecutando `installTicker()` desde el editor de Apps Script.
 - **R-3.4 Acciones.** Cada jugador dispone de P-14 acciones por ronda y puede repetirlas.
 
 | Acción | Efecto | Costo |
@@ -138,11 +138,11 @@ Esta tabla es la única fuente de los números del juego: cambiar una celda camb
 | --- | --- | --- | --- | --- |
 | P-01 | Rondas de la sesión única | 3 | 2 a 4 | R-2.1 |
 | P-02 | Número de sesiones | 1 | 1 | R-2.1 |
-| P-03 | Jugadores por mundo | hasta 20 (mínimo 4) | 4 a 20 | R-2.2 |
+| P-03 | Jugadores por mundo | hasta 20 (mínimo 1 país) | 1 a 20 | R-2.2 |
 | P-04 | Comercio entre todos | Sí (un solo mundo) | Sí | R-2.7 |
 | P-05 | Ventana entre sesiones | No aplica | — | Sección 2 |
-| P-06 | Cierre de ronda | Cuando todos los países vivos pulsan Terminar ronda (respaldo de tiempo según el modo) | 15 a 40 min de respaldo en vivo | R-3.3 |
-| P-06b | Modo de sesión por defecto | Continua, 1440 min (24 h) por ronda; activador `tick()` cada 5 min | 360 a 2880 min | R-3.3b |
+| P-06 | Cierre de ronda | Partida diaria: a medianoche (America/Bogota); en vivo: cuando todos los países vivos pulsan Terminar ronda o al vencer el plazo | 15 a 40 min de respaldo en vivo | R-3.3, R-3.3b |
+| P-06b | Modo de sesión por defecto | Diaria, 1 ronda por día hasta la fecha final (por defecto el próximo 15 de diciembre); ONU de 18:00 a 24:00; activador `tick()` cada minuto | 1 a 60 días | R-3.3b |
 | P-07 | Peso de la sesión | ×1,0 | 1,0 | Sección 4 |
 | P-08 | Población inicial | 10 | 8 a 12 | R-3.1 |
 | P-09 | Agua inicial | 6 | 4 a 10 | R-3.1 |
@@ -278,8 +278,8 @@ Estas 20 pruebas permiten revisar lo que ya construyeron sin leer código: se ej
 | A-18 | Un jugador cierra la pestaña y vuelve con su PIN | Recupera el mismo país y estado | Pendiente |
 | A-19 | Un jugador no actúa en una ronda | El piloto automático cubre el consumo y se abstiene en la ONU | Pendiente |
 | A-20 | Se exportan los registros | Se descargan CSV de ofertas, tratos, votos y estados con seudónimos J-xx | Pendiente |
-| A-21 | Se crea una sala sin elegir modo | La sala queda en sesión continua de 24 horas por ronda | Automatizada |
-| A-22 | Un jugador está ausente (piloto automático) y los demás pulsan Terminar ronda | La ronda cierra sin esperar al ausente; se muestra "X de Y terminaron" | Automatizada |
+| A-21 | Se crea una sala sin elegir modo el 3 de diciembre de 2026 | La sala queda en partida diaria hasta el 15 de diciembre: 12 rondas, cada una cierra a medianoche (hora de Bogotá) y la partida termina el 14 a las 24:00 con el ranking global | Automatizada |
+| A-22 | En la partida diaria todos los países pulsan Terminar ronda | La ronda no cambia hasta medianoche; se muestra "X de Y terminaron" y el anfitrión no puede cerrar la ronda antes | Automatizada |
 | A-23 | El reloj de la ronda vence y nadie tiene la partida abierta | `tick()` cierra la fase; si nada venció no guarda | Automatizada |
 | A-24 | Empieza la semana 2 | Aparece una catástrofe con titular, historia, base real, efecto y mitigación; cada jugador ve solo su propio impacto; no se repite la de la semana anterior | Automatizada |
 | A-25 | A entrega el recurso escaso de la semana a B | A gana +1 confianza una sola vez por semana y suma una entrega escasa a su cooperación | Automatizada |
@@ -304,6 +304,7 @@ Cualquier cambio al juego sigue el mismo camino para que lo construido y lo escr
 
 | Versión | Fecha | Cambio |
 | --- | --- | --- |
+| 1.3 | 3 de diciembre de 2026 | Sin mínimo de países para comenzar (se puede jugar con 1); partida diaria por defecto: 1 ronda por día hasta la fecha final elegida por el anfitrión (por defecto el 15 de diciembre), cierre de cada ronda a medianoche (hora de Bogotá) y ONU de 18:00 a 24:00; Terminar ronda ya no adelanta la ronda en la partida diaria; el modo en vivo queda para pruebas rápidas. |
 | 1.2 | 1 de diciembre de 2026 | Sesión continua por defecto con Terminar ronda y activador `tick()`; catástrofe semanal global; mercado de la semana; la confianza se puede negociar como aval; bono por nueva ruta comercial; ONU explicada (pregunta, debate, consecuencias) y quórum con votos reales; vista de misión; población con hacinamiento proporcional, bono por excedente y previsión. |
 | 1.1 | 30 de noviembre de 2026 | Un solo mundo y una sola sesión: 16–20 jugadores en el mismo mundo, roles repetidos cuando hay más de 10, puntaje y ranking sobre todos, y una ONU por partida. |
 | 1.0 | 30 de noviembre de 2026 | Primera versión formal para la liga: 3 sesiones, grupos de 5 a 6, puntaje acumulado, registro de investigación. Cambios frente al diseño anterior: sesión independiente con estado inicial reducido, ONU global entre la ronda 1 y la 2, la Presidenta ya no convoca sesiones extraordinarias y los objetivos y habilidades se escalaron a 2 o 3 rondas |

@@ -69,7 +69,7 @@ const server = {
     currentState = baseState('lobby');
     currentState.config = Object.assign(currentState.config, config);
     currentState.mode = config.mode;
-    currentState.totalRounds = config.totalRounds;
+    currentState.totalRounds = config.mode === 'daily' ? 12 : config.totalRounds;
     return result();
   },
   joinRoom(code, name, roleId, pin) {
@@ -93,6 +93,7 @@ const server = {
     if (type === 'start') {
       currentState.phase = 'action';
       currentState.players.forEach(p => { p.ready = false; });
+      if (currentState.mode === 'daily') { currentState.dayEndsAt = Date.now() + 3600000; currentState.roundEndsAt = currentState.dayEndsAt; }
     } else if (type === 'produce') {
       if (own.actions < 1) throw new Error('Sin acciones');
       own[data.resource] += data.resource === 'water' ? 3 : 3;
@@ -192,6 +193,16 @@ function assert(condition, message) {
   assert(!$('gameHud').hidden === false, 'game HUD is hidden on home');
   assert($('createRole').options.length === 11, 'all ten roles are available when creating');
   assert(ctx.errors.length === 0, 'no boot errors: ' + ctx.errors.join(' | '));
+  assert(!/al menos 3/i.test(d.body.textContent), 'home and help never mention a minimum of 3 countries');
+  assert($('createMode').value === 'daily' && Array.from($('createMode').options).map(o => o.value).join(',') === 'daily,live', 'create form offers daily (default) and live modes only');
+  assert($('createRoundsField').hidden && !$('createEndDateField').hidden && /^\d{4}-\d{2}-\d{2}$/.test($('createEndDate').value), 'daily mode hides the rounds input and shows a default final date');
+  assert(/\d+ rondas?: del .+ La partida termina el .+ a las 24:00 \(hora de Bogotá\) y se muestra el ranking global\./.test($('createModeHint').textContent), 'daily hint explains rounds, date range and the 24:00 close: ' + $('createModeHint').textContent);
+  $('createMode').value = 'live';
+  $('createMode').dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert(!$('createRoundsField').hidden && !$('createMinutesField').hidden && $('createEndDateField').hidden, 'live mode shows the rounds and minutes inputs');
+  $('createMode').value = 'daily';
+  $('createMode').dispatchEvent(new w.Event('change', { bubbles: true }));
+  const chosenEndDate = $('createEndDate').value;
 
   $('createName').value = 'Leonardo';
   $('createPin').value = '1234';
@@ -199,12 +210,15 @@ function assert(condition, message) {
   $('createForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
   await sleep(100);
   assert(!$('lobby').hidden, 'creating a room enters the functional lobby');
-  assert(currentState.config.mode === 'continuous' && currentState.config.roundMinutes === 1440, 'create room defaults to continuous mode with 24 h rounds');
+  assert(currentState.config.mode === 'daily' && currentState.config.endDate === chosenEndDate && currentState.config.timeZone === 'America/Bogota', 'create room defaults to the daily mode with a final date');
+  assert($('lobbyConfigText').textContent.includes('Partida diaria') && $('lobbyConfigText').textContent.includes('medianoche'), 'lobby shows the daily rounds and date range');
+  assert($('lobbyMode').value === 'daily' && $('lobbyRoundsField').hidden && $('lobbyEndDate').value === chosenEndDate, 'lobby host config shows the final date in daily mode');
+  assert(!/al menos 3/i.test(d.body.textContent), 'lobby never mentions a minimum of 3 countries');
   assert($('lobbyCode').textContent === roomCode, 'room code is rendered in lobby');
   assert($('lobbyPlayers').children.length === 3, 'lobby lists the three countries');
   assert($('lobbySecret').textContent.includes('Inundación'), 'own secret is visible only in own lobby');
   assert(!$('hostConfig').hidden, 'host configuration is available');
-  assert(!$('startGame').disabled, 'host can start with three players');
+  assert(!$('startGame').disabled, 'host can start without a minimum number of countries');
   assert(ctx.errors.length === 0, 'no lobby rendering errors: ' + ctx.errors.join(' | '));
 
   await w.Game2080.run('start');
@@ -216,6 +230,18 @@ function assert(condition, message) {
   assert($('missionDialog').hidden, 'mission briefing opens only once');
   assert($('hudTrust').textContent === '6 / 10' && $('hudTrustLabel').textContent.includes('1 bloqueada'), 'trust is shown as a resource in the top strip with locked hint');
   assert($('readyButton').textContent.includes('Terminar ronda') && $('readyCountText').textContent === '1 de 3 países vivos terminaron', 'round bar shows Terminar ronda and the living countries counter');
+  assert($('endRoundButton').hidden && !$('pauseButton').hidden, 'daily mode hides Cerrar ronda and keeps the host pause button');
+  assert($('roundExplain').textContent.includes('medianoche') && $('roundDeadline').textContent.includes('24:00 (hora de Bogotá)'), 'daily round bar says the round changes at midnight');
+  const unDayState = w.Game2080.state;
+  unDayState.roundEndsAt = unDayState.dayEndsAt - 6 * 3600000;
+  w.Game2080.state = unDayState;
+  assert($('roundDeadline').textContent.includes('La ONU vota de 18:00 a 24:00'), 'UN days mention the 18:00 to 24:00 vote');
+  const liveState = w.Game2080.state;
+  liveState.mode = 'live'; liveState.config.mode = 'live';
+  w.Game2080.state = liveState;
+  assert(!$('endRoundButton').hidden, 'live mode keeps Cerrar ronda for the host');
+  liveState.mode = 'daily'; liveState.config.mode = 'daily'; liveState.roundEndsAt = liveState.dayEndsAt;
+  w.Game2080.state = liveState;
   $('readyButton').click();
   await sleep(40);
   assert(w.Game2080.state.own.ready && $('readyButton').textContent.includes('Seguir jugando'), 'Terminar ronda calls the ready action and offers undo');

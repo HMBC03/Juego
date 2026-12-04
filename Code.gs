@@ -14,6 +14,11 @@ const BACKUP_FOLDER_NAME = '2080 · respaldos';
 const BACKUP_KEEP = 30;
 const CACHE_TTL = 21600;
 const CHUNK = 90000;
+// Partida diaria: 1 ronda por día natural en la zona horaria de la sala, con cierre a medianoche.
+const DEFAULT_TIME_ZONE = 'America/Bogota';
+const DAILY_MAX_ROUNDS = 60;
+const DAILY_UN_HOURS = 6;
+const DAILY_DEFAULT_DAYS = 14;
 const RESOURCE_KEYS = ['water', 'food', 'shelter'];
 const TRADE_KEYS = ['water', 'food', 'shelter', 'energy', 'seeds'];
 // La confianza también se puede negociar (aval de confianza), pero no es un bien físico:
@@ -279,6 +284,60 @@ function doGet() {
 }
 
 function now_() { return Date.now(); }
+// Fechas locales con Intl (funciona igual en Apps Script V8, Node y Deno). Las fechas se manejan como 'YYYY-MM-DD'.
+function tzParts_(ms,tz) {
+  const out={};
+  new Intl.DateTimeFormat('en-CA',{timeZone:tz,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+    .formatToParts(new Date(ms)).forEach(function(x){if(x.type!=='literal')out[x.type]=Number(x.value);});
+  if(out.hour===24)out.hour=0;
+  return out;
+}
+function pad2_(n) { return (n<10?'0':'')+n; }
+function localDate_(ms,tz) { const p=tzParts_(ms,tz); return p.year+'-'+pad2_(p.month)+'-'+pad2_(p.day); }
+function localTime_(ms,tz) { const p=tzParts_(ms,tz); return {hour:p.hour,minute:p.minute}; }
+function validDate_(ymd) {
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(String(ymd||'')))return false;
+  const d=String(ymd).split('-').map(Number);
+  return new Date(Date.UTC(d[0],d[1]-1,d[2])).toISOString().slice(0,10)===ymd;
+}
+function addDays_(ymd,n) { const d=ymd.split('-').map(Number); return new Date(Date.UTC(d[0],d[1]-1,d[2]+n)).toISOString().slice(0,10); }
+function daysBetween_(a,b) {
+  const x=a.split('-').map(Number),y=b.split('-').map(Number);
+  return Math.round((Date.UTC(y[0],y[1]-1,y[2])-Date.UTC(x[0],x[1]-1,x[2]))/86400000);
+}
+// Diferencia entre la hora local y UTC en ese instante, en ms.
+function tzOffset_(ms,tz) { const p=tzParts_(ms,tz); return Date.UTC(p.year,p.month-1,p.day,p.hour,p.minute,p.second)-Math.floor(ms/1000)*1000; }
+function zonedMidnight_(ymd,tz) {
+  const d=ymd.split('-').map(Number),utc=Date.UTC(d[0],d[1]-1,d[2]);
+  const first=utc-tzOffset_(utc,tz);
+  // Segunda corrección por si el cambio de horario cae entre las dos horas.
+  return utc-tzOffset_(first,tz);
+}
+function nextLocalMidnight_(ms,tz) { return zonedMidnight_(addDays_(localDate_(ms,tz),1),tz); }
+function validTimeZone_(tz) { try{new Intl.DateTimeFormat('en-US',{timeZone:tz}).format(new Date(0));return true;}catch(e){return false;} }
+function dateLabel_(ymd) { const d=ymd.split('-'); return d[2]+'/'+d[1]+'/'+d[0]; }
+// Próximo 15 de diciembre posterior a hoy; si queda a más de DAILY_MAX_ROUNDS días, dos semanas desde hoy.
+function defaultEndDate_(tz) {
+  const today=localDate_(now_(),tz),year=Number(today.slice(0,4));
+  let end=year+'-12-15';if(end<=today)end=(year+1)+'-12-15';
+  return daysBetween_(today,end)<=DAILY_MAX_ROUNDS?end:addDays_(today,DAILY_DEFAULT_DAYS);
+}
+function isDaily_(s) { return !!s&&s.mode==='daily'; }
+function roomTimeZone_(s) { return (s.config&&s.config.timeZone)||DEFAULT_TIME_ZONE; }
+function unRound_(s) { return s.totalRounds<=4?(s.round===1):(s.round%3===0); }
+// Plazos del día: la ronda cierra a medianoche local; en días de ONU la acción acaba DAILY_UN_HOURS horas antes.
+function setDailyDeadlines_(s) {
+  const t=now_();
+  let dayEnd=nextLocalMidnight_(t,roomTimeZone_(s));
+  if(s.gameEndsAt)dayEnd=Math.min(dayEnd,s.gameEndsAt);
+  s.dayEndsAt=dayEnd;
+  s.roundEndsAt=unRound_(s)?Math.max(t,dayEnd-DAILY_UN_HOURS*3600000):dayEnd;
+}
+// Número de ronda del día de hoy (día 1 = día de inicio), nunca menor que la ronda siguiente.
+function nextDailyRound_(s) {
+  const day=s.startDate?daysBetween_(s.startDate,localDate_(now_(),roomTimeZone_(s)))+1:0;
+  return Math.max(s.round+1,day);
+}
 function clamp_(n,min,max) { return Math.max(min,Math.min(max,n)); }
 function int_(n,fallback) { const v=Number(n); return Number.isFinite(v)?Math.floor(v):fallback; }
 function copy_(value) { return value == null ? value : JSON.parse(JSON.stringify(value)); }
@@ -561,11 +620,20 @@ function initialCountry_(id,name,roleId,pin,isHost) {
 }
 function normalizeConfig_(config,current) {
   config=config||{}; current=current||{};
-  const mode=config.mode===undefined?(current.mode||'continuous'):String(config.mode);
-  if(mode!=='live'&&mode!=='continuous') throw new Error('El modo debe ser live o continuous.');
-  const totalRounds=config.totalRounds===undefined?(current.totalRounds||3):Number(config.totalRounds);
-  if(!Number.isInteger(totalRounds)||totalRounds<2||totalRounds>16) throw new Error('Las rondas deben ser un entero entre 2 y 16.');
+  const mode=config.mode===undefined?(current.mode||'daily'):String(config.mode);
+  if(mode!=='daily'&&mode!=='live'&&mode!=='continuous') throw new Error('El modo debe ser daily (diaria) o live (en vivo).');
   const randomRoles=config.randomRoles===undefined?!!current.randomRoles:!!config.randomRoles;
+  if(mode==='daily') {
+    const timeZone=config.timeZone===undefined?(current.timeZone||DEFAULT_TIME_ZONE):String(config.timeZone);
+    if(!validTimeZone_(timeZone)) throw new Error('La zona horaria "'+timeZone+'" no es válida.');
+    const endDate=config.endDate===undefined||config.endDate===''?((current.mode==='daily'&&current.endDate)||defaultEndDate_(timeZone)):String(config.endDate);
+    if(!validDate_(endDate)) throw new Error('La fecha final debe tener el formato AAAA-MM-DD.');
+    const totalRounds=daysBetween_(localDate_(now_(),timeZone),endDate);
+    if(totalRounds<1||totalRounds>DAILY_MAX_ROUNDS) throw new Error('La fecha final debe ser posterior a hoy y como máximo dentro de '+DAILY_MAX_ROUNDS+' días.');
+    return {mode:mode,totalRounds:totalRounds,randomRoles:randomRoles,roundMinutes:1440,endDate:endDate,timeZone:timeZone};
+  }
+  const totalRounds=config.totalRounds===undefined?((current.mode!=='daily'&&current.totalRounds)||3):Number(config.totalRounds);
+  if(!Number.isInteger(totalRounds)||totalRounds<2||totalRounds>16) throw new Error('Las rondas deben ser un entero entre 2 y 16.');
   const fallback=mode==='continuous'?1440:25;
   const roundMinutes=config.roundMinutes===undefined?((mode===current.mode&&Number(current.roundMinutes))||fallback):Number(config.roundMinutes);
   if(!Number.isFinite(roundMinutes)||roundMinutes<=0||roundMinutes>2880) throw new Error('La duración debe ser un número positivo de minutos (máximo 2880).');
@@ -600,7 +668,7 @@ function createRoom(name,roleId,pin,config) {
     s.players.push(host);
     setRoomCode_(code);
     addLog_(s,'Sala creada. '+name+' es anfitrión y también gobierna un país.','system');
-    notify_(s,host.id,'Sala '+code+' creada. Comparte el código; se necesitan al menos 3 países.','system');
+    notify_(s,host.id,'Sala '+code+' creada. Comparte el código con los demás países.','system');
     touch_(host.id); saveState_(s);
     return {code:code,playerId:host.id,state:publicState_(s,host.id)};
   } finally {lock.releaseLock();}
@@ -651,7 +719,9 @@ function getRoomInfo() {
   return {
     active:true,code:code,
     phase:s?s.phase:'',round:s?(s.round||0):0,totalRounds:s?(s.totalRounds||0):0,
-    players:s?publicPlayers_(s).length:0
+    players:s?publicPlayers_(s).length:0,mode:s?(s.mode||''):'',
+    endDate:s&&s.config&&s.config.endDate||'',timeZone:s&&s.config&&s.config.timeZone||'',
+    startDate:s&&s.startDate||'',dayEndsAt:s&&s.dayEndsAt||0,gameEndsAt:s&&s.gameEndsAt||0
   };
 }
 
@@ -839,7 +909,8 @@ function publicState_(s,viewerId) {
   const result=s.result?copy_(s.result):null;
   return {
     code:s.code,version:s.version,phase:s.phase,round:s.round,totalRounds:s.totalRounds,mode:s.mode,
-    roundEndsAt:s.roundEndsAt||0,paused:!!s.paused,crisis:canReal?s.crisis:null,
+    roundEndsAt:s.roundEndsAt||0,dayEndsAt:s.dayEndsAt||0,gameEndsAt:s.gameEndsAt||0,startDate:s.startDate||'',
+    paused:!!s.paused,crisis:canReal?s.crisis:null,
     crisisOfficial:s.round>=4&&!canReal?Math.max(0,s.crisis-15):s.crisis,
     isHost:!!me.isHost,config:copy_(s.config),own:own,players:publicPlayers_(s).map(function(p){return publicPlayer_(s,p);}),globalResources:globalResources_(s),
     offers:offers,chats:chats,
@@ -872,9 +943,11 @@ function needsAdvance_(s) {
   if(s.crisis>=100)return true;
   if(s.paused)return false;
   const t=now_();
-  if(s.phase==='action')return allReady_(s)||t>=(s.roundEndsAt||0);
-  if(s.phase==='un')return allVotes_(s)||t>=((s.un&&s.un.endsAt)||0);
-  if(s.phase==='summary')return allReady_(s)||t>=(s.summaryEndsAt||0);
+  // En la partida diaria solo el reloj avanza las fases; Terminar ronda y los votos completos no adelantan nada.
+  const daily=isDaily_(s);
+  if(s.phase==='action')return (!daily&&allReady_(s))||t>=(s.roundEndsAt||0);
+  if(s.phase==='un')return (!daily&&allVotes_(s))||t>=((s.un&&s.un.endsAt)||0);
+  if(s.phase==='summary')return (!daily&&allReady_(s))||t>=(s.summaryEndsAt||0);
   return false;
 }
 // Avanza y guarda solo si el estado cambió. Llamar con el bloqueo tomado.
@@ -1025,13 +1098,26 @@ function startRound_(s,round) {
     ensureEvents_(s,p);
   });
   applyPassives_(s);applyRoundEvents_(s);applyCatastrophe_(s);
-  s.roundEndsAt=now_()+Math.round(s.config.roundMinutes*60000);
-  notifyAll_(s,'Comienza la ronda '+s.round+' de '+s.totalRounds+'.','round');
+  if(isDaily_(s)) {
+    setDailyDeadlines_(s);
+    notifyAll_(s,'Comienza la ronda '+s.round+' de '+s.totalRounds+' (día '+dateLabel_(localDate_(now_(),roomTimeZone_(s)))+').','round');
+  } else {
+    s.roundEndsAt=now_()+Math.round(s.config.roundMinutes*60000);
+    notifyAll_(s,'Comienza la ronda '+s.round+' de '+s.totalRounds+'.','round');
+  }
   addLog_(s,'Comienza la ronda '+s.round+'.','round');
   if(checkGlobalCollapse_(s))finishGame_(s,'Colapso global');
 }
 
 function startGame_(s) {
+  if(isDaily_(s)) {
+    // Las rondas se cuentan desde el día de inicio: 1 ronda por día hasta la medianoche anterior a la fecha final.
+    const tz=roomTimeZone_(s),today=localDate_(now_(),tz),endDate=s.config.endDate;
+    const total=validDate_(endDate)?daysBetween_(today,endDate):0;
+    if(total<1)throw new Error('La fecha final ya llegó: elige en la configuración una fecha posterior a hoy.');
+    if(total>DAILY_MAX_ROUNDS)throw new Error('La fecha final debe estar como máximo dentro de '+DAILY_MAX_ROUNDS+' días.');
+    s.config.totalRounds=total;s.totalRounds=total;s.startDate=today;s.gameEndsAt=zonedMidnight_(endDate,tz);s.dayEndsAt=0;
+  }
   s.phase='action';s.round=0;s.crisis=20;s.result=null;s.summary=null;s.globalMods={};s.pairs={};s.offers=[];s.chats=[];s.catastrophe=null;
   s.players.forEach(function(p){
     if(p.expelled)return;
@@ -1054,7 +1140,7 @@ function allReady_(s) {
   return present.length>0&&count.done===count.total;
 }
 function unDuration_(s) {return (s.mode==='continuous'?360:3)*60000;}
-function summaryDuration_(s) {return (s.mode==='continuous'?5:0.2)*60000;}
+function summaryDuration_(s) {return isDaily_(s)?0:(s.mode==='continuous'?5:0.2)*60000;}
 function openUN_(s,extraordinary,chosenMotion) {
   if(s.phase!=='action')return;
   const pool=MOTIONS.slice();const agenda=[];
@@ -1064,7 +1150,7 @@ function openUN_(s,extraordinary,chosenMotion) {
   agenda.forEach(function(m){m.vetoed=false;});
   s.unSeq=(s.unSeq||0)+1;
   s.phase='un';
-  s.un={id:'un'+s.unSeq,active:true,extraordinary:!!extraordinary,agenda:agenda,endsAt:now_()+unDuration_(s),votes:{},results:[],openedRound:s.round};
+  s.un={id:'un'+s.unSeq,active:true,extraordinary:!!extraordinary,agenda:agenda,endsAt:isDaily_(s)?(s.dayEndsAt||now_()):now_()+unDuration_(s),votes:{},results:[],openedRound:s.round};
   prefillAbsentVotes_(s);
   notifyAll_(s,'Se abre una sesión '+(extraordinary?'extraordinaria ':'')+'de la ONU con 3 mociones. Vota antes del cierre.','un');
   addLog_(s,'Se abre la ONU: '+agenda.map(function(m){return m.name;}).join(', ')+'.','un');
@@ -1082,21 +1168,28 @@ function allVotes_(s) {
 function advance_(s) {
   if(!s||s.paused||s.phase==='lobby'||s.phase==='finished')return;
   let guard=0;
+  const daily=isDaily_(s);
   while(guard++<4&&!s.paused&&s.phase!=='finished') {
     const time=now_();
     if(s.phase==='action') {
-      if(!allReady_(s)&&time<(s.roundEndsAt||0))break;
-      const unAt=s.totalRounds<=4?(s.round===1):(s.round%3===0);
-      if(unAt){openUN_(s,false);continue;}
+      if((daily||!allReady_(s))&&time<(s.roundEndsAt||0))break;
+      if(unRound_(s)){openUN_(s,false);continue;}
       closeRound_(s);continue;
     }
     if(s.phase==='un') {
-      if(!allVotes_(s)&&time<(s.un.endsAt||0))break;
+      if((daily||!allVotes_(s))&&time<(s.un.endsAt||0))break;
       closeUN_(s);if(s.phase==='un')closeRound_(s);continue;
     }
     if(s.phase==='summary') {
-      if(!allReady_(s)&&time<(s.summaryEndsAt||0))break;
-      if(s.round>=s.totalRounds)finishGame_(s,'Final de las rondas previstas');
+      if((daily||!allReady_(s))&&time<(s.summaryEndsAt||0))break;
+      if(daily) {
+        const next=nextDailyRound_(s);
+        if(next>s.totalRounds||(s.gameEndsAt&&time>=s.gameEndsAt)){finishGame_(s,'Final de la fecha prevista');continue;}
+        const skipped=next-s.round-1;
+        if(skipped>0)addLog_(s,skipped===1?'Se saltó 1 ronda por falta de cierre.':'Se saltaron '+skipped+' rondas por falta de cierre.','system');
+        startRound_(s,next);
+      }
+      else if(s.round>=s.totalRounds)finishGame_(s,'Final de las rondas previstas');
       else startRound_(s,s.round+1);
       continue;
     }
@@ -1227,7 +1320,10 @@ function closeRound_(s) {
   addLog_(s,'Cierre de la ronda '+closedRound+': consumo, población, confianza y tratos resueltos. Crisis +4.','round');
   notifyAll_(s,'Cierre de la ronda '+closedRound+'. El resumen ya está disponible.','round');
   const global=checkGlobalCollapse_(s);
-  if(global||closedRound>=s.totalRounds){finishGame_(s,global?'Colapso global':'Final de las rondas previstas');return;}
+  if(global){finishGame_(s,'Colapso global');return;}
+  if(isDaily_(s)) {
+    if((s.gameEndsAt&&now_()>=s.gameEndsAt)||nextDailyRound_(s)>s.totalRounds){finishGame_(s,'Final de la fecha prevista');return;}
+  } else if(closedRound>=s.totalRounds){finishGame_(s,'Final de las rondas previstas');return;}
   s.phase='summary';s.summaryEndsAt=now_()+summaryDuration_(s);
   s.players.forEach(function(p){p.ready=false;});
   s.globalMods.quotaProtected={};
@@ -1575,7 +1671,7 @@ function gameAction(playerId,pin,type,data) {
       addLog_(s,p.name+' actualizó la configuración.','system');
     } else if(type==='start') {
       if(!p.isHost||s.phase!=='lobby')throw new Error('Solo el anfitrión puede iniciar desde el lobby.');
-      if(publicPlayers_(s).length<3)throw new Error('Se necesitan al menos 3 jugadores para empezar.');startGame_(s);
+      startGame_(s);
     } else if(type==='ready') {
       if(s.paused)throw new Error('La partida está pausada.');if(p.collapsed)throw new Error('Un país colapsado no marca Listo.');
       if(['lobby','action','summary'].indexOf(s.phase)<0)throw new Error('No hay una fase que admita Listo en este momento.');p.ready=data.ready===undefined?true:!!data.ready;
@@ -1618,6 +1714,7 @@ function gameAction(playerId,pin,type,data) {
     } else if(type==='veto') {
       if(s.phase!=='un'||!s.un.active||p.roleId!=='activista'||p.usedAbilities.veto)throw new Error('El veto ambiental no está disponible.');const motion=s.un.agenda.find(function(m){return m.id===String(data.motionId||'');});if(!motion||!motion.riskEnvironmental||motion.vetoed)throw new Error('Solo puedes vetar una moción activa de riesgo ambiental.');motion.vetoed=true;p.usedAbilities.veto=true;addLog_(s,p.name+' vetó '+motion.name+'.','un');notifyAll_(s,'Veto ambiental: '+motion.name+' queda bloqueada.','un');
     } else if(type==='endRound') {
+      if(isDaily_(s))throw new Error('En la partida diaria la ronda cambia sola a medianoche.');
       if(!p.isHost)throw new Error('Solo el anfitrión puede cerrar la fase.');
       if(s.paused)throw new Error('La partida está pausada.');
       if(s.phase==='action')s.roundEndsAt=now_()-1;
@@ -1637,12 +1734,17 @@ function gameAction(playerId,pin,type,data) {
 function togglePause_(s,wanted) {
   const pause=wanted===undefined?!s.paused:!!wanted;if(pause===s.paused)return;
   if(pause){s.paused=true;s.pausedAt=now_();notifyAll_(s,'El anfitrión pausó el reloj.','system');}
+  else if(isDaily_(s)) {
+    // La partida diaria sigue el calendario: al reanudar, la ronda vuelve a cerrar en la próxima medianoche.
+    setDailyDeadlines_(s);if(s.phase==='un'&&s.un)s.un.endsAt=s.dayEndsAt;
+    s.paused=false;s.pausedAt=0;notifyAll_(s,'El reloj se reanudó. La ronda cierra a medianoche.','system');
+  }
   else {const elapsed=Math.max(0,now_()-(s.pausedAt||now_()));if(s.roundEndsAt)s.roundEndsAt+=elapsed;if(s.un&&s.un.endsAt)s.un.endsAt+=elapsed;if(s.summaryEndsAt)s.summaryEndsAt+=elapsed;s.paused=false;s.pausedAt=0;notifyAll_(s,'El reloj se reanudó.','system');}
 }
 function restart_(s) {
   const survivors=s.players.filter(function(p){return !p.expelled;});
   s.players=survivors.map(function(p){const fresh=initialCountry_(p.id,p.name,p.roleId,p.pin,p.isHost);ensureEvents_(s,fresh);return fresh;});
-  s.phase='lobby';s.round=0;s.crisis=20;s.roundEndsAt=0;s.summaryEndsAt=0;s.paused=false;s.pausedAt=0;s.offers=[];s.chats=[];s.logs=[];s.notifs=[];s.pairs={};s.globalMods={};s.un={active:false,agenda:[],endsAt:0,results:[],votes:{}};s.summary=null;s.result=null;s.unBackup=null;s.catastrophe=null;s.lastBackup=null;
+  s.phase='lobby';s.round=0;s.crisis=20;s.roundEndsAt=0;s.summaryEndsAt=0;s.dayEndsAt=0;s.gameEndsAt=0;s.startDate='';s.paused=false;s.pausedAt=0;s.offers=[];s.chats=[];s.logs=[];s.notifs=[];s.pairs={};s.globalMods={};s.un={active:false,agenda:[],endsAt:0,results:[],votes:{}};s.summary=null;s.result=null;s.unBackup=null;s.catastrophe=null;s.lastBackup=null;
   addLog_(s,'El anfitrión reinició la partida. Los jugadores y roles vuelven al lobby.','system');notifyAll_(s,'Partida reiniciada: mismo código, jugadores y roles.','system');
 }
 

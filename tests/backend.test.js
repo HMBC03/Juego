@@ -138,7 +138,7 @@ assert(reconnected.playerId === A.id && reconnected.state.players.length === 4, 
 
 throws(() => act(B, 'start'), 'Solo el anfitrión', 'non-host cannot start the match');
 state = act(A, 'start');
-assert(state.phase === 'action' && state.round === 1, 'host starts round one with three or more countries');
+assert(state.phase === 'action' && state.round === 1, 'host starts round one (no minimum number of countries)');
 assert(state.own.actionsRemaining === 3 && state.own.actions === 0, 'round starts with three available actions');
 assert(state.own.forecasts.some(f => f.round === 2), 'each country receives an individual forecast');
 assert(state.own.currentEvents.length === 0, 'round one has no climate event');
@@ -260,9 +260,9 @@ const rawPlayer = (s, who) => s.players.find(p => p.id === who.id);
 const realRandom = deterministicMath.random;
 resetAll();
 
-const v2 = ctx.createRoom('Ana', 'gobierno', '5001', { totalRounds: 6, randomRoles: false });
-assert(v2.state.config.mode === 'continuous' && v2.state.config.roundMinutes === 1440, 'default configuration is a continuous session of 24 hours per round');
-assert(v2.state.mode === 'continuous', 'room mode follows the continuous default');
+const v2 = ctx.createRoom('Ana', 'gobierno', '5001', { mode: 'continuous', totalRounds: 6, randomRoles: false });
+assert(v2.state.config.mode === 'continuous' && v2.state.config.roundMinutes === 1440, 'legacy continuous mode is still accepted with 24 hours per round');
+assert(v2.state.mode === 'continuous', 'room mode follows the legacy continuous configuration');
 const code2 = v2.code;
 const P = { id: v2.playerId, pin: '5001', name: 'Ana' };
 const E = { id: ctx.joinRoom(code2, 'Eva', 'empresario', '5002').playerId, pin: '5002' };
@@ -494,6 +494,105 @@ assert(ctx.listarRespaldos()[0].name.includes('-cerrada-'), 'cerrarSala() keeps 
 const fresh = ctx.createRoom('Otra', 'medico', '9999', {});
 assert(fresh.code && ctx.roomCode_() === fresh.code && raw().players.length === 1, 'a new room can be created after cerrarSala()');
 assert(ctx.cerrarSala().includes('cerrada') && ctx.cerrarSala() === 'No había ninguna sala activa.', 'cerrarSala() is safe to run twice');
+
+// ---------------------------------------------------------------------------
+// v1.3: partida diaria (1 ronda por día en America/Bogota hasta la fecha final) y sin mínimo de países.
+// ---------------------------------------------------------------------------
+const realNow = ctx.now_;
+let clock = Date.parse('2026-12-03T22:00:00-05:00');
+ctx.now_ = () => clock;
+const at = isoText => Date.parse(isoText);
+resetAll();
+const dflt = ctx.createRoom('Rosa', 'medico', '7001', {});
+assert(dflt.state.config.mode === 'daily' && dflt.state.mode === 'daily' && dflt.state.config.endDate === '2026-12-15' && dflt.state.config.timeZone === 'America/Bogota' && dflt.state.totalRounds === 12, 'default room is daily until the next 15 December (12 rounds on 2026-12-03)');
+assert(ctx.getRoomInfo().endDate === '2026-12-15' && ctx.getRoomInfo().mode === 'daily', 'getRoomInfo exposes the daily final date');
+assert(!dflt.state.notifications.some(n => /al menos 3/i.test(n.message)), 'room creation no longer mentions a minimum of 3 countries');
+resetAll();
+throws(() => ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '2026-12-03' }), 'posterior a hoy', 'a final date equal to today is rejected');
+throws(() => ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '2026-11-30' }), 'posterior a hoy', 'a final date in the past is rejected');
+throws(() => ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '2027-02-02' }), '60 días', 'a final date more than 60 days ahead is rejected');
+throws(() => ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '15/12/2026' }), 'AAAA-MM-DD', 'a malformed final date is rejected');
+throws(() => ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '2026-12-15', timeZone: 'Marte/Olympus' }), 'zona horaria', 'an unknown time zone is rejected');
+assert(ctx.normalizeConfig_({ mode: 'daily', endDate: '2027-02-01' }, {}).totalRounds === 60, 'a final date exactly 60 days ahead is accepted');
+assert(!ctx.getRoomInfo().active, 'rejected configurations do not create a room');
+
+const daily = ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '2026-12-15' });
+assert(daily.state.totalRounds === 12 && daily.state.config.timeZone === 'America/Bogota', 'daily room until 2026-12-15 created on 2026-12-03 has 12 rounds');
+const R = { id: daily.playerId, pin: '7001' };
+const dsee = () => ctx.getGameState(daily.code, R.id, R.pin);
+const dplay = (type, data) => ctx.gameAction(R.id, R.pin, type, data || {});
+const boost = () => { const s = raw(); Object.assign(rawPlayer(s, R), { water: 60, food: 60, shelter: 30, trust: 7 }); saveRaw(s); };
+state = dplay('start');
+assert(state.phase === 'action' && state.round === 1 && state.players.length === 1, 'the host can start a daily game alone (no minimum of countries)');
+assert(state.roundEndsAt === at('2026-12-04T05:00:00Z') && state.dayEndsAt === at('2026-12-04T05:00:00Z'), 'round one ends at local midnight in Bogotá');
+assert(state.gameEndsAt === at('2026-12-15T05:00:00Z') && state.startDate === '2026-12-03', 'the game ends on 2026-12-14 at 24:00 Bogotá time');
+assert(state.notifications.some(n => n.message.includes('Comienza la ronda 1 de 12 (día 03/12/2026)')), 'round notification names the local day');
+boost();
+state = dplay('ready');
+assert(state.phase === 'action' && state.round === 1 && state.own.ready && state.readyCount.done === 1 && state.readyCount.total === 1, 'Terminar ronda by every country does not change the round in daily mode');
+assert(!ctx.tick().changed && dsee().round === 1, 'tick() before midnight does not advance a daily round');
+throws(() => dplay('endRound'), 'medianoche', 'endRound is rejected in daily mode');
+
+clock = at('2026-12-04T05:01:00Z');
+let dtick = ctx.tick();
+state = dsee();
+assert(dtick.changed && state.phase === 'action' && state.round === 2, 'after midnight tick() starts round 2');
+assert(state.roundEndsAt === at('2026-12-05T05:00:00Z') && state.dayEndsAt === at('2026-12-05T05:00:00Z'), 'round 2 ends at the next local midnight');
+
+clock = at('2026-12-05T05:00:30Z'); boost();
+ctx.tick(); state = dsee();
+assert(state.round === 3 && state.phase === 'action', 'round 3 starts at the next midnight');
+assert(state.roundEndsAt === at('2026-12-05T23:00:00Z') && state.dayEndsAt === at('2026-12-06T05:00:00Z'), 'on a UN day the action phase ends at 18:00 local time');
+clock = at('2026-12-05T23:00:30Z');
+ctx.tick(); state = dsee();
+assert(state.phase === 'un' && state.un.active && state.un.endsAt === at('2026-12-06T05:00:00Z'), 'the UN votes from 18:00 until midnight');
+state.un.agenda.filter(m => !m.vetoed).forEach(m => { state = dplay('vote', { motionId: m.id, vote: 'yes' }); });
+assert(state.phase === 'un' && state.round === 3, 'complete votes do not close the UN early in daily mode');
+
+clock = at('2026-12-08T15:00:00Z'); boost();
+dtick = ctx.tick(); state = dsee();
+assert(dtick.changed && state.round === 6 && state.phase === 'action', 'after two missed days the round jumps to the calendar day index');
+assert(state.logs.some(l => l.message === 'Se saltaron 2 rondas por falta de cierre.'), 'skipped rounds are logged');
+
+clock = at('2026-12-08T20:00:00Z');
+state = dplay('pause', { paused: true });
+assert(state.paused, 'host can pause a daily game');
+throws(() => dplay('produce', { resource: 'water' }), 'pausada', 'pause blocks actions in daily mode');
+clock = at('2026-12-09T20:00:00Z');
+assert(!ctx.tick().changed && dsee().round === 6, 'a paused daily game does not advance at midnight');
+state = dplay('pause', { paused: false });
+assert(!state.paused && state.round === 6 && state.dayEndsAt === at('2026-12-10T05:00:00Z') && state.roundEndsAt === at('2026-12-09T23:00:00Z'), 'resume recomputes the deadline to the next midnight instead of shifting it');
+clock = at('2026-12-09T23:30:00Z');
+ctx.tick(); state = dsee();
+assert(state.phase === 'un' && state.un.endsAt === at('2026-12-10T05:00:00Z'), 'the UN of the resumed day closes at midnight');
+
+clock = at('2026-12-14T15:00:00Z'); boost();
+ctx.tick(); state = dsee();
+assert(state.round === 12 && state.phase === 'action' && state.logs.some(l => l.message === 'Se saltaron 5 rondas por falta de cierre.'), 'the last calendar day is round 12');
+clock = at('2026-12-15T04:59:00Z');
+ctx.tick(); state = dsee();
+assert(state.phase === 'un' && state.round === 12, 'the game is still running at 23:59 of the last day');
+clock = at('2026-12-15T05:00:00Z');
+dtick = ctx.tick(); state = dsee();
+assert(dtick.changed && state.phase === 'finished' && state.result && state.result.reason === 'Final de la fecha prevista', 'the game finishes at 00:00 of the final date');
+assert(state.result.players.length === 1 && state.result.championId === R.id && Number.isFinite(state.result.players[0].leaguePoints), 'the finished daily game shows the global ranking');
+
+// Una sala diaria creada antes cuenta las rondas desde el día en que empieza.
+resetAll();
+clock = at('2026-12-03T12:00:00Z');
+const later = ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '2026-12-15' });
+clock = at('2026-12-05T15:00:00Z');
+state = ctx.gameAction(later.playerId, '7001', 'start', {});
+assert(state.round === 1 && state.totalRounds === 10 && state.startDate === '2026-12-05' && state.config.totalRounds === 10, 'starting later recomputes the rounds from the start day');
+resetAll();
+clock = at('2026-12-03T12:00:00Z');
+const stale = ctx.createRoom('Rosa', 'medico', '7001', { mode: 'daily', endDate: '2026-12-04' });
+clock = at('2026-12-04T15:00:00Z');
+throws(() => ctx.gameAction(stale.playerId, '7001', 'start', {}), 'fecha final', 'a daily game cannot start once the final date has arrived');
+const liveCfg = ctx.gameAction(stale.playerId, '7001', 'configure', { config: { mode: 'live', totalRounds: 4, roundMinutes: 10 } });
+assert(liveCfg.config.mode === 'live' && liveCfg.totalRounds === 4 && liveCfg.config.endDate === undefined, 'the host can switch a daily lobby to live mode');
+resetAll();
+ctx.now_ = realNow;
 
 console.log(failures === 0 ? 'BACKEND TESTS PASSED' : 'BACKEND TESTS FAILED: ' + failures);
 process.exit(failures === 0 ? 0 : 1);
