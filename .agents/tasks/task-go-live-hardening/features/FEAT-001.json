@@ -1,0 +1,22 @@
+{
+  "id": "FEAT-001",
+  "type": "chore",
+  "description": "Baseline: confirm the current tree (commit ef3e9db on main) passes all tests and the local server plays a short game, before any change.",
+  "status": "completed",
+  "steps": [
+    "Run `git status --short` and confirm the tree is clean (only .agents/tasks/task-go-live-hardening/ may be untracked).",
+    "Run `npm.cmd run test:all` and record the result lines (BACKEND, STORE, UI) and the printed X-Game-Build fingerprint (expected ea3f52e3...).",
+    "Run the syntax checks: `node --check dev-server.js`, `node --check scripts/admin.js`, and dynamic import of supabase/functions/_shared/{engine,api,supabase-store,http}.js.",
+    "Local playthrough: start `node dev-server.js --reset --port 3011` in the background with STATE_FILE pointing to a temp file (so .dev-state.json is untouched), then POST {fn,args} to http://127.0.0.1:3011/api to createRoom (daily mode, end date 2026-12-15), start the game alone, run one gameAction, call getGameState, and confirm ok:true responses. Stop the server and delete the temp state files.",
+    "Write the results in this feature's findings."
+  ],
+  "acceptance_criteria": [
+    "npm.cmd run test:all exits 0",
+    "The local playthrough creates a room, starts with 1 country and accepts an action without errors"
+  ],
+  "verification": [
+    "npm.cmd run test:all"
+  ],
+  "blocked_reason": null,
+  "findings": "Baseline on ef3e9db (main), no code changes, no commit. 1) git status --short: only .agents/tasks/task-go-live-hardening/ untracked. 2) npm.cmd run test:all exit 0: 'BACKEND TESTS PASSED', 'STORE TESTS PASSED' (PGlite skip: module not installed), 'UI TESTS PASSED'; no FAIL lines. X-Game-Build = ea3f52e3c74b0f485e06761f4a42a8962d1f560048fb60c969bf652ad1b2525c (matches live function v3). 3) node --check dev-server.js and scripts/admin.js exit 0; dynamic import of engine/api/supabase-store/http.js all ok. 4) Local playthrough on port 3011 with STATE_FILE=%TEMP%\\jeugo-feat001-state.json: createRoom ['Prueba','agricultor','1234',{mode:'daily',endDate:'2026-12-15'}] ok (returns {code,playerId,state}); gameAction start ok; getGameState ok: phase=action, round 1/11, mode=daily, 1 player, version 2; gameAction publicAct ok (trust 6->7, version 3); getGameState ok. Per-player action count lives in result.own (not in players[]). Server stopped, temp files deleted, .dev-state.json untouched (LastWriteTime 2026-11-25). SANDBOX QUIRKS for later features: (a) every background process is killed when the shell command ends, and run_in_background refuses server commands, so start the server with Start-Process -NoNewWindow -PassThru (redirect stdout/stderr to temp files), drive it with Invoke-RestMethod and Stop-Process it, all inside ONE execute_pwsh command; (b) a Node driver that spawned dev-server.js as a child and used fetch() hung with no output for 60 s, so prefer the PowerShell Invoke-RestMethod approach; (c) send the JSON body as UTF-8 bytes ([Text.Encoding]::UTF8.GetBytes) for Spanish text."
+}

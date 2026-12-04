@@ -1,0 +1,20 @@
+{
+  "task_id": "task-go-live-hardening",
+  "task_description": "Follow-up to task-supabase-daily-rounds (review v1 NEEDS_CHANGES). Re-check the game end to end, fix the 9 pending review issues (paginated export, egress cache, import to daily mode, Apps Script freeze docs, PIN lockout, GAME_TIMEZONE docs, daily edge-case docs, atomic replace, deploy docs), make CI workflows safe for a Vercel-hosted private repo, apply the new additive migration to the live Supabase project, commit locally, and list every manual step the user must do (push, function redeploy, Vercel, secrets, backups).",
+  "status": "in_progress",
+  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-004", "FEAT-003"],
+  "user_decisions": [
+    "Review issue 5 (PIN brute-force lockout) dropped: user says it does not matter, the game is temporary for a university research group.",
+    "Raise actions per round from 3 to 5.",
+    "Add a host button to delete the room and create another (implemented as close with backup, data stays recoverable).",
+    "Clarify or remove the 'Objetivo diplomático / Investigar: agua a pagar / Alimentos a pagar' fields."
+  ],
+  "blocked_reason": null,
+  "live_findings": [
+    "2026-12-04 05:15 UTC: Edge Function game version 3 ACTIVE, verify_jwt false, X-Game-Build ea3f52e3c74b0f485e06761f4a42a8962d1f560048fb60c969bf652ad1b2525c (matches local code). POST getRoomInfo via pg_net returned 200 ok:true.",
+    "User created active room 566464 at 05:12 UTC (live mode, 25 min rounds, 3 rounds, 1 player); snapshots 519 and 520 exist. Do not touch.",
+    "pg_cron game-tick (every minute) and game-cron-cleanup active, last runs succeeded.",
+    "2026-12-04 15:46 UTC: planner applied migration game_hardening via MCP apply_migration; live version is 20261204154650 (local file must be renamed from 20261204070000_game_hardening.sql). Verified: game_load_since(null,null) returns code 566464, stamp '0' (rev null until next write), state present; anon cannot execute game_load_since; service_role can execute game_replace; still 1 active room; max snapshot id 523.",
+    "Security advisor: WARN public.rls_auto_enable() executable by anon/authenticated (handled in FEAT-002 migration); INFO RLS without policies on game tables (intended)."
+  ]
+}
