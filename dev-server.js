@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const crypto = require('crypto');
+const { makeDriveApp } = require('./scripts/drive-mock');
 
 const args = process.argv.slice(2);
 const portIndex = args.indexOf('--port');
@@ -52,6 +53,11 @@ function cachePut(key, value, seconds) {
     expires: seconds ? Date.now() + (Number(seconds) * 1000) : 0
   };
 }
+function cacheGetAll(keys) {
+  const out = {};
+  keys.forEach(key => { const v = cacheGet(key); if (v !== null) out[key] = v; });
+  return out;
+}
 
 const properties = {
   getProperty: key => (key in store ? store[key] : null),
@@ -65,11 +71,16 @@ const ctx = {
   CacheService: {
     getScriptCache: () => ({
       get: cacheGet,
-      put: cachePut
+      put: cachePut,
+      getAll: cacheGetAll,
+      putAll: (map, seconds) => Object.keys(map).forEach(key => cachePut(key, map[key], seconds)),
+      remove: key => { delete cacheStore[key]; },
+      removeAll: keys => keys.forEach(key => { delete cacheStore[key]; })
     })
   },
+  DriveApp: makeDriveApp(store.DRIVE = store.DRIVE || {}, persist),
   LockService: {
-    getScriptLock: () => ({ waitLock() {}, releaseLock() {} })
+    getScriptLock: () => ({ waitLock() {}, tryLock() { return true; }, releaseLock() {} })
   },
   Utilities: {
     formatDate: () => {
@@ -96,6 +107,7 @@ const ALLOWED_FUNCTIONS = new Set([
   'createRoom',
   'joinRoom',
   'getAvailableRoles',
+  'getRoomInfo',
   'getGameState',
   'gameAction'
 ]);

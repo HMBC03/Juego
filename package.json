@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "node dev-server.js",
     "dev:reset": "node dev-server.js --reset",
+    "seed:test": "node scripts/seed-test.js",
+    "seed:test:start": "node scripts/seed-test.js --start",
+    "seed:test:reset": "node scripts/reset-test.js",
     "test": "node tests/backend.test.js",
     "test:ui": "node tests/ui.test.js",
     "test:all": "node tests/backend.test.js && node tests/ui.test.js"

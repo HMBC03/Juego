@@ -22,14 +22,25 @@ function ownState() {
   return {
     id: 'p1', name: 'Leonardo', roleId: 'medico', roleName: roleNames.medico,
     population: 10, water: 10, food: 10, shelter: 6, trust: 6, tech: 0,
-    actions: 2, maxActions: 2, ready: false, collapsed: false, abandoned: false,
+    actions: 3, maxActions: 3, ready: false, collapsed: false, abandoned: false,
     objective: 'Población ≥ 15, confianza ≥ 7 y agua ≥ 15.',
     resource: 'Pierdes la mitad de población por hambre y epidemias.',
     secret: 'Tu refugio principal es vulnerable a la primera Inundación.',
     ability: { description: 'Triaje evita hasta 2 pérdidas de población.', cooldown: 0 },
     weakness: 'Ambas acciones de producir rinden −1.',
     forecasts: [{ round: 2, type: 'epidemic' }], assets: {}, modifiers: {},
-    publicActUsed: false, forced: false, ration: false
+    publicActUsed: false, forced: false, ration: false, trustLocked: 1,
+    mission: {
+      title: 'Hospital de campaña', briefing: 'Mantén a tu gente con vida y sana.', objective: 'Población ≥ 15, confianza ≥ 7 y agua ≥ 15.',
+      conditions: [
+        { label: 'Población', current: 10, target: 15, op: '>=', met: false },
+        { label: 'Confianza', current: 6, target: 7, op: '>=', met: false },
+        { label: 'Agua', current: 15, target: 15, op: '>=', met: true }
+      ],
+      met: 1, total: 3, points: { max: 20, each: 6.67, current: 6.67, note: 'Se suman al cierre.' }
+    },
+    populationOutlook: { capacity: 12, free: 2, projectedGrowth: 1, projectedLoss: 0, reasons: ['Agua y alimentos cubiertos: +1 de crecimiento.'] },
+    catastropheImpact: null
   };
 }
 function baseState(phase = 'lobby') {
@@ -40,7 +51,11 @@ function baseState(phase = 'lobby') {
     own: ownState(), players: JSON.parse(JSON.stringify(players)),
     globalResources: { water: 36, food: 32, shelter: 18, population: 31, capacity: 36, trustAverage: 5.5, techAverage: 1, active: 3, collapsed: 0 },
     offers: [], chats: [],
-    un: { active: false, agenda: [], endsAt: null, voted: 0, results: [], canVeto: false },
+    un: { active: false, agenda: [], endsAt: null, voted: 0, results: [], canVeto: false,
+      rules: { what: 'La ONU reúne a todos los países para votar medidas globales.', how: 'Mayoría simple; la Presidenta vota doble.', quorum: 'Hace falta que vote la mitad.' } },
+    readyCount: { done: 1, total: 3 },
+    market: { scarce: 'water', label: 'agua', week: 1, bonusText: 'Entregar agua en un trato da +1 de confianza.' },
+    catastrophe: null,
     logs: [{ time: '12:00', round: 1, kind: 'system', message: 'Sala creada.' }],
     notifications: [], summary: null, result: null
   };
@@ -60,6 +75,9 @@ const server = {
   joinRoom(code, name, roleId, pin) {
     if (code !== roomCode) throw new Error('Código incorrecto');
     return result();
+  },
+  getRoomInfo() {
+    return currentState ? { active: true, code: roomCode, phase: currentState.phase, round: currentState.round, totalRounds: currentState.totalRounds, players: currentState.players.length } : { active: false };
   },
   getAvailableRoles(code) {
     if (code !== roomCode) throw new Error('Código incorrecto');
@@ -181,6 +199,7 @@ function assert(condition, message) {
   $('createForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
   await sleep(100);
   assert(!$('lobby').hidden, 'creating a room enters the functional lobby');
+  assert(currentState.config.mode === 'continuous' && currentState.config.roundMinutes === 1440, 'create room defaults to continuous mode with 24 h rounds');
   assert($('lobbyCode').textContent === roomCode, 'room code is rendered in lobby');
   assert($('lobbyPlayers').children.length === 3, 'lobby lists the three countries');
   assert($('lobbySecret').textContent.includes('Inundación'), 'own secret is visible only in own lobby');
@@ -191,19 +210,40 @@ function assert(condition, message) {
   await w.Game2080.run('start');
   await sleep(30);
   assert(!$('game').hidden, 'starting opens the country game screen');
+  assert(!$('missionDialog').hidden && $('missionDialogTitle').textContent === 'Hospital de campaña', 'mission briefing dialog opens at the start of round 1');
+  $('missionDialog').querySelector('[data-close-dialog]').click();
+  w.Game2080.state = w.Game2080.state;
+  assert($('missionDialog').hidden, 'mission briefing opens only once');
+  assert($('hudTrust').textContent === '6 / 10' && $('hudTrustLabel').textContent.includes('1 bloqueada'), 'trust is shown as a resource in the top strip with locked hint');
+  assert($('readyButton').textContent.includes('Terminar ronda') && $('readyCountText').textContent === '1 de 3 países vivos terminaron', 'round bar shows Terminar ronda and the living countries counter');
+  $('readyButton').click();
+  await sleep(40);
+  assert(w.Game2080.state.own.ready && $('readyButton').textContent.includes('Seguir jugando'), 'Terminar ronda calls the ready action and offers undo');
+  $('readyButton').click();
+  await sleep(40);
+  assert(!w.Game2080.state.own.ready, 'Seguir jugando undoes the ready state');
+  assert($('populationOutlook').textContent.includes('+1 la próxima semana') && $('populationReasons').textContent.includes('crecimiento'), 'population card shows the projected change and reasons');
+  assert($('populationWarning').hidden, 'no overcrowding warning while population fits');
+  assert(!$('missionCard').hidden && $('missionCardProgress').textContent.includes('1 de 3'), 'country view shows the compact mission card');
+  assert($('opportunityList').textContent.includes('Sofía') && $('opportunityList').textContent.includes('Demanda de la semana'), 'opportunities list low-reserve countries and the market');
+  d.querySelector('[data-nav="mission"]').click();
+  assert(!$('view-mission').hidden && $('missionList').children.length === 3, 'mission view lists every condition');
+  assert($('missionList').textContent.includes('10 / 15') && $('missionPoints').textContent.includes('/ 20 puntos') && $('missionProgress').textContent.includes('1 de 3'), 'mission view shows current vs target, progress and points');
+  assert($('missionTips').children.length >= 1, 'mission view derives tips from open conditions');
+  w.Game2080.setView('country', false);
   assert($('waterValue').textContent === '10', 'initial private water is rendered');
   assert($('capacityValue').textContent === '12', 'shelter capacity is rendered');
   assert($('forecastTitle').textContent === 'Epidemia', 'individual forecast is rendered');
-  assert($('countryList').textContent.includes('Malena'), 'community countries are rendered');
-  assert(!$('countryList').textContent.includes('10 agua · 10 alimentos'), 'other country private reserves are not exposed');
+  assert((w.Game2080.state.players || []).some(p => p.name === 'Malena'), 'community countries are present in the game');
+  assert(!$('resourceCountryRows').textContent.includes('10 agua · 10 alimentos'), 'other country private reserves are not exposed');
 
   await w.Game2080.run('produce', { resource: 'water' });
   assert($('waterValue').textContent === '13', 'production updates real private resources');
-  assert($('actionsLeft').textContent.startsWith('1 / 2'), 'production consumes one action');
+  assert($('actionsLeft').textContent.startsWith('2 / 3'), 'production consumes one action');
   await w.Game2080.run('build');
   assert($('shelterValue').textContent === '8', 'construction adds two shelters');
   assert($('capacityValue').textContent === '16', 'construction updates population capacity');
-  assert($('actionsLeft').textContent.startsWith('0 / 2'), 'two actions exhaust the round bank');
+  assert($('actionsLeft').textContent.startsWith('1 / 3'), 'two actions leave one action');
 
   w.Game2080.setView('resources', false);
   assert(!$('view-resources').hidden && $('detailWater').textContent === '13', 'resource center shows real private reserves');
@@ -221,24 +261,73 @@ function assert(condition, message) {
 
   w.Game2080.setView('trade', false);
   assert(!$('view-trade').hidden && $('view-country').hidden, 'trade navigation changes the active view');
+  assert(!$('marketBadge').hidden && $('marketTitle').textContent === 'Agua', 'market badge shows the scarce resource of the week');
+  assert($('give-trust') && $('receive-trust') && $('give-trust').max === '2', 'composer offers trust as a term on both sides (max 2)');
+  assert($('kindGrid').children.length === 4, 'kind selector explains the four trade kinds available to the role');
   $('offerRecipient').value = 'p2';
   $('offerType').value = 'deferred';
-  $('giveResource').value = 'water'; $('giveAmount').value = '2';
-  $('receiveResource').value = 'food'; $('receiveAmount').value = '3';
+  $('give-water').value = '2';
+  $('receive-food').value = '3';
   $('deliveryRound').value = '2'; $('guarantee').value = '1';
+  $('give-water').dispatchEvent(new w.Event('input', { bubbles: true }));
+  assert($('offerSummary').textContent.includes('Entregas 2 agua a Malena y recibes 3 alimentos en la ronda 2'), 'composer shows a live summary sentence');
+  assert(!$('offerMarketHint').hidden, 'composer highlights delivering the scarce resource');
   $('offerForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
   await sleep(60);
   assert(lastOffer && lastOffer.give.water === 2 && lastOffer.receive.food === 3, 'free trade sends both bundles');
   assert(lastOffer.guarantee === 1 && lastOffer.dueRound === 2, 'deferred trade includes guarantee and due round');
   assert($('offerComposer').hidden, 'valid offer closes the composer');
+  assert($('activeOffersCount').textContent === '1' && d.querySelectorAll('#offerSlots .on').length === 1, 'active offers counter shows 1 of 5');
+  w.Game2080.openComposer && w.Game2080.openComposer();
+  $('offerType').value = 'immediate';
+  $('offerType').dispatchEvent(new w.Event('change', { bubbles: true }));
+  $('offerRecipient').value = 'p3';
+  d.querySelector('[data-step="1"][data-target="give-trust"]').click();
+  $('receive-food').value = '2';
+  $('offerForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await sleep(60);
+  assert(lastOffer.give.trust === 1 && lastOffer.receive.food === 2 && lastOffer.kind === 'immediate', 'trust aval is sent in the offer payload');
+  $('offerType').value = 'immediate';
+  w.Game2080.openComposer();
+  $('give-trust').value = '6';
+  $('offerForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  assert($('offerValidation').textContent.includes('máximo 2'), 'composer rejects a trust aval above 2');
+  $('cancelOffer').click();
+  d.querySelector('[data-offer-filter="sent"]').click();
+  assert($('offerList').textContent.includes('Enviada a Malena') && $('offerList').textContent.includes('1 de confianza (aval)'), 'outgoing offer cards show direction and the trust term');
+
+  const catState = w.Game2080.state;
+  catState.round = 2;
+  catState.catastrophe = { id: 'heatDome', week: 2, current: true, name: 'Cúpula de calor', headline: 'El cielo se vuelve un horno.', story: 'Una cúpula de alta presión atrapa el calor.', reality: 'Como en Canadá en 2021.', effect: 'Todos pierden agua.', mitigation: 'Ten 8 agua o más.', scarce: 'water', scarceLabel: 'agua' };
+  catState.own.catastropheImpact = { week: 2, delta: { water: -2 }, mitigated: false, overcrowded: false, details: ['−2 agua'] };
+  catState.own.population = 14;
+  catState.own.shelter = 6;
+  catState.own.populationOutlook = { capacity: 12, free: 0, projectedGrowth: 0, projectedLoss: 1, reasons: ['Hacinamiento: 2 sin plaza.'] };
+  w.Game2080.state = catState;
+  assert(!$('catastropheBanner').hidden && $('catTitle').textContent === 'Cúpula de calor' && $('catWeek').textContent.includes('semana 2'), 'catastrophe banner renders name and week');
+  assert($('catImpact').textContent.includes('perdió −2 agua'), 'catastrophe banner shows own impact');
+  ['Canadá', 'Todos pierden agua', 'Ten 8 agua', 'atrapa el calor'].forEach(t => assert($('catDetails').textContent.includes(t), 'catastrophe details include ' + t));
+  assert(!$('catastropheDialog').hidden && $('catDialogContent').textContent.includes('Basado en hechos reales'), 'catastrophe opens a dialog the first time');
+  $('catastropheDialog').querySelector('[data-close-dialog]').click();
+  w.Game2080.state = w.Game2080.state;
+  assert($('catastropheDialog').hidden, 'catastrophe dialog opens only once per week');
+  assert(!$('populationWarning').hidden && $('populationWarning').textContent.includes('Hacinamiento') && !$('popBuildHint').hidden, 'overcrowding shows a text warning and the build suggestion');
+  assert($('populationOutlook').textContent.includes('−1 por hacinamiento'), 'population outlook shows the projected overcrowding loss');
+  d.querySelector('[data-nav="log"]').click();
+  w.Game2080.state.logs.unshift({ time: '12:03', round: 2, kind: 'catastrophe', message: 'Cúpula de calor golpea al mundo.' });
+  w.Game2080.state = w.Game2080.state;
+  assert($('newsTrack').textContent.includes('Catástrofe'), 'news ticker labels catastrophe entries');
+  d.querySelector('#newsDialog [data-close-dialog]').click();
 
   w.Game2080.setView('country', false);
   const unState = w.Game2080.state;
   unState.phase = 'un';
   unState.un = {
-    active: true, endsAt: Date.now() + 180000, results: [], myVotes: {},
+    active: true, endsAt: Date.now() + 180000, results: [], myVotes: {}, rules: currentState.un.rules,
     agenda: [
-      { id: 'fund', name: 'Fondo global de agua', type: 'Aporte', cost: '3 agua', effect: 'Reparte agua.' },
+      { id: 'fund', name: 'Fondo global de agua', type: 'Aporte', cost: '3 agua', effect: 'Reparte agua.',
+        question: '¿Creamos un fondo común de agua?', debate: { pro: ['Salva a los países secos.', 'Suma cooperación.'], contra: ['Cuesta 3 agua.', 'Beneficia a quien no aporta.'] },
+        ifPassed: 'Cada país en déficit recibe agua.', ifFailed: 'Nadie recibe ayuda.', yourGain: 'Cooperación +2 si pagas.', yourCost: 'Pagas 3 agua.' },
       { id: 'moratorium', name: 'Moratoria climática', type: 'Mixta', cost: 'Producción −1', effect: 'Crisis −10.' },
       { id: 'geo', name: 'Geoingeniería', type: 'Aporte', cost: '2 agua y 2 alimentos', effect: 'Resultado incierto.', risk: true }
     ]
@@ -246,6 +335,11 @@ function assert(condition, message) {
   w.Game2080.state = unState;
   w.Game2080.setView('un', false);
   assert($('motionList').children.length === 3, 'UN agenda renders three motions');
+  const fundCard = d.querySelector('[data-motion="fund"]').textContent;
+  ['Se vota:', '¿Creamos un fondo común de agua?', 'A favor', 'Salva a los países secos.', 'En contra', 'Si se aprueba', 'Si se rechaza', 'Qué ganas si votas Sí', 'Cooperación +2', 'Qué te cuesta', 'Pagas 3 agua.'].forEach(t => assert(fundCard.includes(t), 'motion card explains: ' + t));
+  const geoCard = d.querySelector('[data-motion="geo"]').textContent;
+  assert(geoCard.includes('Se vota:') && geoCard.includes('Qué te cuesta') && geoCard.includes('2 agua y 2 alimentos'), 'motion card falls back when explanation fields are missing');
+  assert($('unIntroText').textContent.includes('medidas globales') && $('unRulesList').textContent.includes('Presidenta vota doble'), 'UN intro and rules come from state.un.rules');
   assert($('submitVotes').disabled, 'votes cannot be submitted before all motions are decided');
   ['fund', 'moratorium', 'geo'].forEach((id, index) => {
     const input = d.querySelector('input[name="vote-' + id + '"][value="' + (index === 1 ? 'no' : 'yes') + '"]');
@@ -267,6 +361,7 @@ function assert(condition, message) {
   assert($('waterValue').textContent === String(currentState.own.water), 'restored state keeps resource changes');
   assert((w.localStorage.getItem('d2080.session.v2') || '').includes(roomCode), 'session persists room and player credentials');
   assert(ctx.errors.length === 0, 'no session restore errors: ' + ctx.errors.join(' | '));
+  if (!$('missionDialog').hidden) $('missionDialog').querySelector('[data-close-dialog]').click();
   const eventState = w.Game2080.state;
   eventState.own.currentEvents = [{ round: 1, type: 'Epidemia', details: ['−1 población', '1 evitada por Triaje'] }];
   w.Game2080.state = eventState;
@@ -274,6 +369,35 @@ function assert(condition, message) {
   assert($('eventContent').textContent.includes('Triaje'), 'event summary includes mitigation details');
   $('eventDialog').querySelector('[data-close-dialog]').click();
   assert($('eventDialog').hidden, 'event dialog can be dismissed');
+
+  const oldState = w.Game2080.state;
+  ['readyCount', 'market', 'catastrophe'].forEach(k => delete oldState[k]);
+  delete oldState.un.rules;
+  ['trustLocked', 'mission', 'populationOutlook', 'catastropheImpact'].forEach(k => delete oldState.own[k]);
+  w.Game2080.state = oldState;
+  assert(ctx.errors.length === 0, 'older state without new fields renders without errors: ' + ctx.errors.join(' | '));
+  assert(/de 3 países vivos terminaron/.test($('readyCountText').textContent), 'ready counter falls back to counting living players');
+  assert($('marketBadge').hidden && $('catastropheBanner').hidden && $('missionCard').hidden && $('populationOutlook').hidden, 'new panels hide when their fields are missing');
+  assert($('hudTrustLabel').textContent === 'Confianza' && $('unRulesList').children.length > 0, 'trust strip and UN rules fall back');
+
+  $('logoutButton').click();
+  await sleep(20);
+  assert(!$('home').hidden && !$('resumeCard').hidden && $('resumeText').textContent.includes(roomCode), 'home offers Volver a mi país after leaving');
+  assert($('joinRoleField').hidden, 'role select is hidden for returning players');
+  assert(!$('roomBanner').hidden && $('roomBannerCode').textContent === roomCode && $('createTab').disabled, 'home shows the active room code and blocks creating a second room');
+  $('joinCode').value = '';
+  $('roomBannerUse').click();
+  assert($('joinCode').value === roomCode, 'Usar este código fills the join form');
+  $('resumeButton').click();
+  assert($('joinCode').value === roomCode && $('joinName').value === 'Leonardo', 'Volver a mi país fills room code and name');
+  $('joinPin').value = '1234';
+  let joinArgs = null;
+  const origJoin = server.joinRoom;
+  server.joinRoom = function (code, name, roleId, p) { joinArgs = [code, name, roleId, p]; return origJoin(code, name, roleId, p); };
+  $('joinForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await sleep(80);
+  server.joinRoom = origJoin;
+  assert(joinArgs && joinArgs[2] === '' && !$('game').hidden, 'a registered player re-enters with code, name and PIN only (no role)');
   ctx.dom.window.close();
 
   console.log(fails === 0 ? 'UI TESTS PASSED' : 'UI TESTS FAILED: ' + fails);
