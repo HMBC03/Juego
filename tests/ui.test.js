@@ -17,6 +17,7 @@ const players = [
 let currentState;
 let lastChat;
 let lastOffer;
+const fetchCalls = [];
 
 function ownState() {
   return {
@@ -83,12 +84,14 @@ const server = {
     if (code !== roomCode) throw new Error('Código incorrecto');
     return Object.keys(roleNames).map((id, index) => ({ id, name: roleNames[id], available: index !== 1 }));
   },
-  getGameState(code, playerId, pin) {
+  getGameState(code, playerId, pin, knownVersion) {
     if (code !== roomCode || playerId !== 'p1' || pin !== '1234') throw new Error('Sesión inválida');
+    if (knownVersion != null && knownVersion === currentState.version) return { unchanged: true, version: currentState.version };
     return currentState;
   },
   gameAction(playerId, pin, type, data) {
     if (playerId !== 'p1' || pin !== '1234') throw new Error('Sesión inválida');
+    currentState.version++;
     const own = currentState.own;
     if (type === 'start') {
       currentState.phase = 'action';
@@ -152,27 +155,17 @@ function makeDom(preload, storage) {
       window.matchMedia = function () { return { matches: false, addListener() {}, removeListener() {} }; };
       if (preload) window.localStorage.setItem('d2080.session.v2', JSON.stringify(preload));
       Object.keys(storage || {}).forEach(k => window.localStorage.setItem(k, storage[k]));
-      window.google = {
-        script: {
-          run: {
-            withSuccessHandler(success) {
-              return {
-                withFailureHandler(failure) {
-                  const runner = {};
-                  Object.keys(server).forEach(name => {
-                    runner[name] = function () {
-                      const args = Array.from(arguments);
-                      Promise.resolve().then(() => server[name].apply(null, args))
-                        .then(r => success && success(JSON.parse(JSON.stringify(r))))
-                        .catch(e => failure && failure(new Error(e.message || String(e))));
-                    };
-                  });
-                  return runner;
-                }
-              };
-            }
-          }
-        }
+      // Transporte fetch: POST /api {fn,args} -> {ok,result} | {ok:false,error}, servido por el backend falso.
+      window.fetch = function (url, init) {
+        const body = JSON.parse((init && init.body) || '{}');
+        fetchCalls.push({ url: String(url), method: init && init.method, fn: body.fn, args: body.args });
+        return Promise.resolve().then(() => {
+          if (String(url) !== '/api' || !init || init.method !== 'POST') throw new Error('Ruta inesperada ' + url);
+          const handler = Object.prototype.hasOwnProperty.call(server, body.fn) ? server[body.fn] : null;
+          if (!handler) return { ok: false, error: 'Función no permitida: ' + body.fn };
+          return { ok: true, result: JSON.parse(JSON.stringify(handler.apply(null, body.args || []))) };
+        }).catch(e => ({ ok: false, error: e.message || String(e) }))
+          .then(payload => ({ ok: true, status: 200, json: () => Promise.resolve(payload) }));
       };
     }
   });
@@ -457,6 +450,32 @@ function assert(condition, message) {
   assert(!$('summaryDialog').hidden && $('summaryTitle').textContent === 'Resumen de la ronda 6' && !$('assemblyButton').hidden, 'the 23:00 close of a UN day shows the new summary with the Assembly button');
   assert($('roundExplain').textContent.includes('hasta medianoche') && $('roundExplain').textContent.includes('Asamblea'), 'the daily summary round bar explains the window until midnight');
   assert(ctx.errors.length === 0, 'no daily summary errors: ' + ctx.errors.join(' | '));
+
+  // Sondeo por versión: el cliente manda knownVersion y, si nada cambió, conserva su estado sin re-render completo.
+  assert(fetchCalls.length > 0 && fetchCalls.every(c => c.url === '/api' && c.method === 'POST'), 'every backend call is a fetch POST to /api');
+  assert(!('google' in w), 'the client has no Apps Script transport left');
+  w.Game2080.state = Object.assign(w.Game2080.state, { version: currentState.version });
+  const kept = w.Game2080.state;
+  fetchCalls.length = 0;
+  await w.Game2080.poll();
+  const pollCall = fetchCalls.find(c => c.fn === 'getGameState');
+  assert(pollCall && pollCall.args[3] === currentState.version, 'poll sends the known state version as the 4th argument');
+  assert(w.Game2080.state === kept && w.Game2080.state.own && ctx.errors.length === 0, 'an {unchanged:true} answer keeps the current state');
+  currentState.version++;
+  currentState.round = 7;
+  await w.Game2080.poll();
+  assert(w.Game2080.state.round === 7 && w.Game2080.state.version === currentState.version, 'a newer version replaces the state');
+  ctx.dom.window.close();
+  currentState.round = 6;
+
+  // Errores del servidor llegan como mensajes legibles.
+  ctx = makeDom();
+  w = ctx.dom.window; d = w.document; $ = id => d.getElementById(id);
+  await sleep(80);
+  $('joinCode').value = '000000'; $('joinName').value = 'Nadie'; $('joinPin').value = '1234';
+  $('joinForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await sleep(80);
+  assert(d.body.textContent.includes('Código incorrecto'), 'a backend {ok:false,error} is shown to the player');
   ctx.dom.window.close();
 
   console.log(fails === 0 ? 'UI TESTS PASSED' : 'UI TESTS FAILED: ' + fails);

@@ -1,21 +1,24 @@
 /*
  * 2080 · Los últimos días
- * Motor autoritativo para una única sala. No requiere manipulador.
- * Compatible con Google Apps Script V8 (sin módulos).
+ * Motor autoritativo para una única sala, como módulo ES portátil: funciona igual en Node 24
+ * (servidor local y pruebas) y en Deno (Supabase Edge Function). No usa servicios externos:
+ * el reloj, el azar y los identificadores se inyectan, y la persistencia la hace la capa api.js.
+ *
+ * Unidad de trabajo: run(room, fn, args) recibe la sala activa cargada ({code, state, version, presence}
+ * o null), ejecuta UNA operación de forma síncrona sobre una copia en memoria y devuelve
+ * {result, write, touched}. write es null si no hay que guardar nada; si no, indica qué persistir:
+ * {kind:'create'|'save'|'replace', code, state, version (anterior + 1), snapshotReason, nextDeadlineAt}.
+ * touched son los jugadores vistos (presencia), que se guardan aparte sin subir la versión.
  */
-const PROP = PropertiesService.getScriptProperties();
-const ROOM_KEY = 'ROOM_CODE';
-const STATE_KEY = 'STATE';
-const STATE_FILE_KEY = 'STATE_FILE_ID';
-const STATE_VERSION_KEY = 'STATE_VERSION';
-const STATE_FILE_NAME = '2080 · estado.json';
-const BACKUP_FOLDER_KEY = 'BACKUP_FOLDER_ID';
-const BACKUP_FOLDER_NAME = '2080 · respaldos';
-const BACKUP_KEEP = 30;
-const CACHE_TTL = 21600;
-const CHUNK = 90000;
+export function createEngine(deps) {
+deps = deps || {};
+const clock_ = typeof deps.now === 'function' ? deps.now : function(){ return Date.now(); };
+const random_ = typeof deps.random === 'function' ? deps.random : function(){ return Math.random(); };
+const uuid_ = typeof deps.uuid === 'function' ? deps.uuid : function(){ return globalThis.crypto.randomUUID(); };
+// Presencia: un jugador está en línea si se le vio en los últimos ONLINE_MS milisegundos.
+const ONLINE_MS = 120000;
 // Partida diaria: 1 ronda por día natural en la zona horaria de la sala, con cierre a medianoche.
-const DEFAULT_TIME_ZONE = 'America/Bogota';
+const DEFAULT_TIME_ZONE = deps.defaultTimeZone || 'America/Bogota';
 const DAILY_MAX_ROUNDS = 60;
 const DAILY_UN_HOURS = 6;
 const DAILY_SUMMARY_HOURS = 1;
@@ -277,15 +280,8 @@ function explainMotion_(m) {
   return m;
 }
 
-function doGet() {
-  return HtmlService.createHtmlOutputFromFile('Index')
-    .setTitle('2080 · Los últimos días')
-    .addMetaTag('viewport','width=device-width, initial-scale=1')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
-}
-
-function now_() { return Date.now(); }
-// Fechas locales con Intl (funciona igual en Apps Script V8, Node y Deno). Las fechas se manejan como 'YYYY-MM-DD'.
+function now_() { return clock_(); }
+// Fechas locales con Intl (funciona igual en Node y Deno). Las fechas se manejan como 'YYYY-MM-DD'.
 function tzParts_(ms,tz) {
   const out={};
   new Intl.DateTimeFormat('en-CA',{timeZone:tz,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})
@@ -351,68 +347,11 @@ function clamp_(n,min,max) { return Math.max(min,Math.min(max,n)); }
 function int_(n,fallback) { const v=Number(n); return Number.isFinite(v)?Math.floor(v):fallback; }
 function copy_(value) { return value == null ? value : JSON.parse(JSON.stringify(value)); }
 function role_(id) { return ROLES.find(function(r){return r.id===id;}); }
-// Almacenamiento: el estado completo vive en un archivo JSON de Drive (fuente de verdad, sin el tope de 9 KB
-// de PropertiesService) y se copia en CacheService en trozos de CHUNK caracteres para que los sondeos de
-// cada 3 s lean sin bloqueo. La clave 'st_meta' se escribe al final para no mezclar versiones.
-function roomCode_() {
-  try{const c=cache_().get('room_code');if(c!==null)return c==='-'?'':c;}catch(e){}
-  const code=PROP.getProperty(ROOM_KEY)||'';
-  try{cache_().put('room_code',code||'-',CACHE_TTL);}catch(e){}
-  return code;
-}
-function setRoomCode_(code) {
-  if(code)PROP.setProperty(ROOM_KEY,code);else PROP.deleteProperty(ROOM_KEY);
-  try{cache_().put('room_code',code||'-',CACHE_TTL);}catch(e){}
-}
-function stateFileId_() {
-  try{const c=cache_().get('st_file');if(c)return c;}catch(e){}
-  const id=PROP.getProperty(STATE_FILE_KEY)||'';
-  if(id)try{cache_().put('st_file',id,CACHE_TTL);}catch(e){}
-  return id;
-}
-function cacheMeta_() { try{return JSON.parse(cache_().get('st_meta')||'null');}catch(e){return null;} }
-// Escapa lo no ASCII para que cada trozo pese en bytes lo mismo que en caracteres (límite de 100 KB por valor).
-function cacheState_(version,json,fromSave) {
-  try {
-    const c=cache_(),prev=cacheMeta_();
-    if(!fromSave&&prev&&int_(prev.v,0)>version)return;
-    const ascii=json.replace(/[\u007f-\uffff]/g,function(ch){return '\\u'+('000'+ch.charCodeAt(0).toString(16)).slice(-4);});
-    const n=Math.max(1,Math.ceil(ascii.length/CHUNK)),map={};
-    for(let i=0;i<n;i++)map['st_'+version+'_'+i]=ascii.slice(i*CHUNK,(i+1)*CHUNK);
-    c.putAll(map,CACHE_TTL);c.put('st_meta',JSON.stringify({v:version,n:n}),CACHE_TTL);
-    if(prev&&prev.v!==version){const old=[];for(let i=0;i<prev.n;i++)old.push('st_'+prev.v+'_'+i);c.removeAll(old);}
-  } catch(e) {
-    console.error('No se pudo escribir el estado en caché: '+e);
-    try{cache_().remove('st_meta');}catch(e2){}
-  }
-}
-// Con locked=true (rutas que van a guardar) la caché solo vale si su versión coincide con STATE_VERSION;
-// así una caché desfasada nunca sobrescribe Drive. Los sondeos (locked=false) no leen propiedades.
-function readCachedJson_(locked) {
-  try {
-    const meta=cacheMeta_();if(!meta||!meta.n)return null;
-    if(locked&&String(meta.v)!==PROP.getProperty(STATE_VERSION_KEY))return null;
-    const keys=[];for(let i=0;i<meta.n;i++)keys.push('st_'+meta.v+'_'+i);
-    const got=cache_().getAll(keys);
-    if(!keys.every(function(k){return got[k]!=null;}))return null;
-    return keys.map(function(k){return got[k];}).join('');
-  } catch(e) {return null;}
-}
-function readState_(locked) {
-  const cached=readCachedJson_(locked);
-  if(cached)return normalize_(JSON.parse(cached));
-  const id=stateFileId_();
-  if(id) {
-    const json=DriveApp.getFileById(id).getBlob().getDataAsString('UTF-8');
-    const s=JSON.parse(json);cacheState_(int_(s.version,0),json,false);
-    return normalize_(s);
-  }
-  // Migración: estado antiguo guardado en PropertiesService.
-  const old=PROP.getProperty(STATE_KEY);
-  if(!old)return null;
-  const s=JSON.parse(old);saveState_(s);PROP.deleteProperty(STATE_KEY);
-  return normalize_(s);
-}
+// Unidad de trabajo en curso (ver run al final). Cada operación es síncrona, así que basta una variable:
+// guarda la sala cargada, la copia del estado sobre la que se trabaja, la presencia y lo que hay que persistir.
+let cur = null;
+function roomCode_() { return cur&&cur.room?String(cur.room.code||''):''; }
+function readState_() { return cur?cur.state:null; }
 function normalize_(s) {
   s.players=s.players||[]; s.offers=s.offers||[]; s.chats=s.chats||[];
   s.logs=s.logs||[]; s.notifs=s.notifs||[]; s.pairs=s.pairs||{};
@@ -424,108 +363,56 @@ function normalize_(s) {
   });
   return s;
 }
-function saveState_(s) {
-  s.version=(int_(s.version,0)||0)+1;
-  const key=backupKey_(s),backup=!!key&&key!==s.lastBackup;if(backup)s.lastBackup=key;
-  const json=JSON.stringify(s);
-  let id=stateFileId_(),file=null;
-  if(id)try{file=DriveApp.getFileById(id);}catch(e){console.error('No se encontró el archivo de estado '+id+'; se crea uno nuevo.');}
-  if(file)file.setContent(json);
-  else {id=DriveApp.createFile(STATE_FILE_NAME,json,'application/json').getId();PROP.setProperty(STATE_FILE_KEY,id);}
-  PROP.setProperty(STATE_VERSION_KEY,String(s.version));
-  try{cache_().put('st_file',id,CACHE_TTL);}catch(e){}
-  cacheState_(s.version,json,true);
-  if(backup)backup_(s,json);
-}
-// Respaldos: uno al empezar cada ronda y otro al terminar la partida, en la carpeta BACKUP_FOLDER_NAME.
+// Respaldos: la capa de almacenamiento guarda una copia al empezar cada ronda ('r<ronda>') y al terminar ('fin').
 function backupKey_(s) {
   if(s.phase==='finished')return 'fin';
   if(['action','un','summary'].indexOf(s.phase)>=0&&s.round>=1)return 'r'+s.round;
   return null;
 }
-function backupFolder_() {
-  const id=PROP.getProperty(BACKUP_FOLDER_KEY);
-  if(id)try{return DriveApp.getFolderById(id);}catch(e){}
-  const it=DriveApp.getFoldersByName(BACKUP_FOLDER_NAME);
-  const folder=it.hasNext()?it.next():DriveApp.createFolder(BACKUP_FOLDER_NAME);
-  PROP.setProperty(BACKUP_FOLDER_KEY,folder.getId());
-  return folder;
+// Próximo plazo de la fase actual (ms) para que el programador sepa cuándo hace falta un tick; null si no corre el reloj.
+function nextDeadline_(s) {
+  if(!s||s.paused||['action','un','summary'].indexOf(s.phase)<0)return null;
+  const t=s.phase==='un'?(s.un&&s.un.endsAt):s.phase==='summary'?s.summaryEndsAt:s.roundEndsAt;
+  return Number(t)>0?Number(t):null;
 }
-function backupFiles_(folder) {
-  const out=[],it=folder.getFiles();
-  while(it.hasNext()){const f=it.next();if(!f.isTrashed())out.push(f);}
-  return out.sort(function(a,b){return b.getDateCreated().getTime()-a.getDateCreated().getTime()||(b.getName()<a.getName()?-1:1);});
+// No escribe nada: deja anotado en la unidad de trabajo qué debe persistir api.js (versión anterior + 1).
+function saveState_(s,reason) {
+  const base=cur.baseVersion!=null?cur.baseVersion:(cur.room?int_(cur.room.version,0):0);
+  s.version=base+1;
+  let snapshot=reason||null;
+  const key=backupKey_(s);
+  if(key&&key!==s.lastBackup){s.lastBackup=key;if(!snapshot)snapshot=key;}
+  cur.state=s;
+  cur.write={kind:cur.kind||(cur.room?'save':'create'),code:String(s.code),state:s,version:s.version,snapshotReason:snapshot,nextDeadlineAt:nextDeadline_(s)};
 }
-function backup_(s,json) {
-  try {
-    const folder=backupFolder_();
-    const name='respaldo-'+s.code+'-r'+(s.round||0)+(s.phase==='finished'?'-fin':'')+'-'+Utilities.formatDate(new Date(),Session.getScriptTimeZone(),'yyyyMMdd-HHmmss')+'.json';
-    folder.createFile(name,json,'application/json');
-    backupFiles_(folder).slice(BACKUP_KEEP).forEach(function(f){f.setTrashed(true);});
-  } catch(e) {console.error('No se pudo crear el respaldo: '+e);}
-}
-// Ejecutar desde el editor: lista los respaldos, del más reciente al más antiguo.
-function listarRespaldos() {
-  const list=backupFiles_(backupFolder_()).map(function(f){return {id:f.getId(),name:f.getName(),date:Utilities.formatDate(f.getDateCreated(),Session.getScriptTimeZone(),'yyyy-MM-dd HH:mm:ss')};});
-  console.log(list.length?list.map(function(r){return r.date+'  '+r.name+'  '+r.id;}).join('\n'):'No hay respaldos.');
-  return list;
-}
-// Ejecutar desde el editor: restaurarRespaldo() recupera el más reciente; restaurarRespaldo('id') uno concreto.
-// La partida restaurada queda en pausa con el tiempo que le quedaba; el anfitrión la reanuda.
-function restaurarRespaldo(fileId) {
-  const lock=LockService.getScriptLock();lock.waitLock(10000);
-  try {
-    const file=fileId?DriveApp.getFileById(String(fileId)):(backupFiles_(backupFolder_())[0]||null);
-    if(!file)throw new Error('No hay respaldos en la carpeta '+BACKUP_FOLDER_NAME+'.');
-    const s=normalize_(JSON.parse(file.getBlob().getDataAsString('UTF-8')));
-    const cur=readState_(true);s.version=Math.max(int_(s.version,0),cur?int_(cur.version,0):0);
-    if(['action','un','summary'].indexOf(s.phase)>=0) {
-      if(!s.paused) {
-        const shift=Math.max(0,now_()-file.getDateCreated().getTime());
-        if(s.roundEndsAt)s.roundEndsAt+=shift;if(s.summaryEndsAt)s.summaryEndsAt+=shift;if(s.un&&s.un.endsAt)s.un.endsAt+=shift;
-        s.paused=true;s.pausedAt=now_();
-      }
-      notifyAll_(s,'Se restauró un respaldo de la ronda '+s.round+'. El anfitrión debe reanudar el reloj.','system');
+// Restaura un estado guardado (respaldo o importación). Si estaba en juego queda en pausa con el tiempo que
+// le quedaba; el anfitrión lo reanuda. Si la sala activa es otra, api.js la cierra (con copia) antes de activar esta.
+function restoreState(saved,savedAt,reason) {
+  if(!saved||typeof saved!=='object'||Array.isArray(saved)||!Array.isArray(saved.players)||!String(saved.code||'').trim())throw new Error('El archivo no contiene un estado de partida válido (faltan el código o los jugadores).');
+  const s=normalize_(copy_(saved));s.code=String(s.code).trim();
+  const room=cur.room,same=!!room&&room.code===s.code;
+  cur.kind=same?'save':'replace';
+  cur.baseVersion=same?int_(room.version,0):Math.max(int_(saved.version,0),room?int_(room.version,0):0);
+  cur.state=s;
+  if(['action','un','summary'].indexOf(s.phase)>=0) {
+    if(!s.paused) {
+      const shift=Math.max(0,now_()-(Number(savedAt)||now_()));
+      if(s.roundEndsAt)s.roundEndsAt+=shift;if(s.summaryEndsAt)s.summaryEndsAt+=shift;if(s.un&&s.un.endsAt)s.un.endsAt+=shift;
+      s.paused=true;s.pausedAt=now_();
     }
-    saveState_(s);setRoomCode_(s.code);
-    const msg='Respaldo restaurado: '+file.getName()+' (sala '+s.code+', ronda '+(s.round||0)+', fase '+s.phase+').';
-    console.log(msg);return msg;
-  } finally {lock.releaseLock();}
+    notifyAll_(s,(reason==='importada'?'Se importó la partida en la ronda ':'Se restauró un respaldo de la ronda ')+s.round+'. El anfitrión debe reanudar el reloj.','system');
+  }
+  saveState_(s,reason||'restaurada');
+  return {code:s.code,round:s.round||0,phase:s.phase,version:s.version,paused:!!s.paused};
 }
-// Ejecutar desde el editor cuando nadie puede entrar a la sala activa (por ejemplo, una sala de prueba olvidada).
-// Guarda una copia en la carpeta de respaldos, manda el archivo de estado a la papelera y libera el código,
-// así Crear sala vuelve a funcionar. Para deshacerlo, restaurarRespaldo() recupera esa copia.
-function cerrarSala() {
-  // google.script.run puede llamar a cualquier función global: solo el dueño del proyecto (editor) puede cerrar la sala.
-  const owner=Session.getEffectiveUser().getEmail();
-  if(!owner||Session.getActiveUser().getEmail()!==owner) throw new Error('cerrarSala solo se puede ejecutar desde el editor de Apps Script.');
-  const lock=LockService.getScriptLock();lock.waitLock(10000);
-  try {
-    const code=roomCode_();let s=null;
-    try{s=readState_(true);}catch(e){console.error('No se pudo leer el estado: '+e);}
-    let saved='';
-    if(s) {
-      const name='respaldo-'+s.code+'-r'+(s.round||0)+'-cerrada-'+Utilities.formatDate(new Date(),Session.getScriptTimeZone(),'yyyyMMdd-HHmmss')+'.json';
-      backupFolder_().createFile(name,JSON.stringify(s),'application/json');saved=name;
-    }
-    const id=PROP.getProperty(STATE_FILE_KEY);
-    if(id)try{DriveApp.getFileById(id).setTrashed(true);}catch(e){console.error('No se pudo mandar a la papelera el archivo '+id+': '+e);}
-    [STATE_FILE_KEY,STATE_VERSION_KEY,STATE_KEY].forEach(function(k){PROP.deleteProperty(k);});
-    setRoomCode_('');
-    try {
-      const c=cache_(),meta=cacheMeta_(),keys=['st_meta','st_file'];
-      if(meta)for(let i=0;i<meta.n;i++)keys.push('st_'+meta.v+'_'+i);
-      c.removeAll(keys);
-    } catch(e) {}
-    const msg=(code||s)?'Sala '+(code||(s&&s.code)||'')+' cerrada. Ya se puede crear una sala nueva.'+(saved?' Copia guardada en '+BACKUP_FOLDER_NAME+': '+saved+'.':''):'No había ninguna sala activa.';
-    console.log(msg);return msg;
-  } finally {lock.releaseLock();}
+function stamp_() {
+  const p=tzParts_(now_(),cur&&cur.state?roomTimeZone_(cur.state):DEFAULT_TIME_ZONE);
+  return pad2_(p.hour)+':'+pad2_(p.minute)+':'+pad2_(p.second);
 }
-function stamp_() { return Utilities.formatDate(new Date(),Session.getScriptTimeZone(),'HH:mm:ss'); }
-function cache_() { return CacheService.getScriptCache(); }
-function touch_(id) { cache_().put('seen_'+id,String(now_()),120); }
-function online_(id) { return !!cache_().get('seen_'+id); }
-function makeId_(prefix) { return prefix+'_'+Utilities.getUuid(); }
+// Presencia: se anota quién se vio en esta operación; api.js la guarda aparte sin cambiar la versión del estado.
+function touch_(id) { if(!cur)return; cur.presence[id]=now_(); if(cur.touched.indexOf(id)<0)cur.touched.push(id); }
+function online_(id) { const t=cur&&cur.presence?Number(cur.presence[id]):0; return t>0&&now_()-t<ONLINE_MS; }
+function makeId_(prefix) { return prefix+'_'+uuid_(); }
 function validPin_(pin) { return /^\d{4,8}$/.test(String(pin||'')); }
 function cleanName_(name) {
   const value=String(name||'').trim().replace(/\s+/g,' ').slice(0,30);
@@ -652,63 +539,57 @@ function normalizeConfig_(config,current) {
 function randomAvailableRole_(s) {
   const free=ROLES.filter(function(r){return !s.players.some(function(p){return !p.expelled&&p.roleId===r.id;});});
   const pool=free.length?free:ROLES;
-  return pool[Math.floor(Math.random()*pool.length)].id;
+  return pool[Math.floor(random_()*pool.length)].id;
 }
 
 function createRoom(name,roleId,pin,config) {
-  if(roomCode_()||readState_()) throw new Error('Ya existe una sala activa'+(roomCode_()?' (código '+roomCode_()+')':'')+'. Entra con ese código, tu nombre y tu PIN. Si nadie la usa, quien administra el proyecto puede cerrarla ejecutando cerrarSala en el editor de Apps Script.');
+  if(roomCode_()||readState_()) throw new Error('Ya existe una sala activa'+(roomCode_()?' (código '+roomCode_()+')':'')+'. Entra con ese código, tu nombre y tu PIN. Si nadie la usa, quien administra el juego puede cerrarla con la función de administración closeRoom (se guarda una copia).');
   if(!validPin_(pin)) throw new Error('El PIN debe tener entre 4 y 8 números.');
   name=cleanName_(name);
   const cfg=normalizeConfig_(config||{},{});
-  const lock=LockService.getScriptLock(); lock.waitLock(10000);
-  try {
-    if(roomCode_()||readState_(true)) throw new Error('Ya existe una sala activa.');
-    const code=String(Math.floor(100000+Math.random()*900000));
-    const s={
-      code:code,version:0,phase:'lobby',round:0,totalRounds:cfg.totalRounds,mode:cfg.mode,
-      config:cfg,roundEndsAt:0,summaryEndsAt:0,paused:false,pausedAt:0,
-      crisis:20,players:[],offers:[],chats:[],logs:[],notifs:[],notifSeq:0,
-      pairs:{},globalMods:{},un:{active:false,agenda:[],endsAt:0,results:[]},
-      summary:null,result:null,offerSeq:0,unSeq:0,lastSummary:null,catastrophe:null
-    };
-    const chosen=cfg.randomRoles?randomAvailableRole_(s):String(roleId||'');
-    if(!role_(chosen)) throw new Error('Selecciona un personaje válido.');
-    const host=initialCountry_(makeId_('p'),name,chosen,pin,true);
-    s.players.push(host);
-    setRoomCode_(code);
-    addLog_(s,'Sala creada. '+name+' es anfitrión y también gobierna un país.','system');
-    notify_(s,host.id,'Sala '+code+' creada. Comparte el código con los demás países.','system');
-    touch_(host.id); saveState_(s);
-    return {code:code,playerId:host.id,state:publicState_(s,host.id)};
-  } finally {lock.releaseLock();}
+  const code=String(Math.floor(100000+random_()*900000));
+  const s={
+    code:code,version:0,phase:'lobby',round:0,totalRounds:cfg.totalRounds,mode:cfg.mode,
+    config:cfg,roundEndsAt:0,summaryEndsAt:0,paused:false,pausedAt:0,
+    crisis:20,players:[],offers:[],chats:[],logs:[],notifs:[],notifSeq:0,
+    pairs:{},globalMods:{},un:{active:false,agenda:[],endsAt:0,results:[]},
+    summary:null,result:null,offerSeq:0,unSeq:0,lastSummary:null,catastrophe:null
+  };
+  const chosen=cfg.randomRoles?randomAvailableRole_(s):String(roleId||'');
+  if(!role_(chosen)) throw new Error('Selecciona un personaje válido.');
+  const host=initialCountry_(makeId_('p'),name,chosen,pin,true);
+  s.players.push(host);
+  cur.kind='create';cur.state=s;
+  addLog_(s,'Sala creada. '+name+' es anfitrión y también gobierna un país.','system');
+  notify_(s,host.id,'Sala '+code+' creada. Comparte el código con los demás países.','system');
+  touch_(host.id); saveState_(s);
+  return {code:code,playerId:host.id,state:publicState_(s,host.id)};
 }
 
 function joinRoom(code,name,roleId,pin) {
   assertCode_(code);
   if(!validPin_(pin)) throw new Error('El PIN debe tener entre 4 y 8 números.');
   name=cleanName_(name);
-  const lock=LockService.getScriptLock(); lock.waitLock(10000);
-  try {
-    const s=readState_(true); if(!s||s.code!==roomCode_()) throw new Error('No hay una sala activa.');
-    const existing=s.players.find(function(p){return !p.expelled&&p.name.toLowerCase()===name.toLowerCase();});
-    if(existing) {
-      if(String(existing.pin)!==String(pin)) throw new Error('Ese nombre ya está en uso o el PIN no coincide.');
-      if(!s.config.randomRoles&&roleId&&String(roleId)!==existing.roleId) throw new Error('Para retomar este país debes elegir el mismo rol.');
-      touch_(existing.id);saveState_(s);
-      return {code:s.code,playerId:existing.id,state:publicState_(s,existing.id)};
-    }
-    if(s.phase!=='lobby') throw new Error('La partida ya comenzó; reconéctate con tu nombre y PIN.');
-    const chosen=s.config.randomRoles?randomAvailableRole_(s):String(roleId||'');
-    if(!role_(chosen)) throw new Error('Selecciona un personaje válido.');
-    const freeRole=ROLES.some(function(r){return !s.players.some(function(p){return !p.expelled&&p.roleId===r.id;});});
-    if(freeRole&&s.players.some(function(p){return !p.expelled&&p.roleId===chosen;})) throw new Error('Ese personaje ya fue elegido.');
-    const p=initialCountry_(makeId_('p'),name,chosen,pin,false);
-    s.players.push(p);
-    addLog_(s,name+' se unió como '+role_(chosen).name+'.','join');
-    notifyAll_(s,name+' se unió a la partida.','join');
-    touch_(p.id);saveState_(s);
-    return {code:s.code,playerId:p.id,state:publicState_(s,p.id)};
-  } finally {lock.releaseLock();}
+  const s=readState_(); if(!s||s.code!==roomCode_()) throw new Error('No hay una sala activa.');
+  const existing=s.players.find(function(p){return !p.expelled&&p.name.toLowerCase()===name.toLowerCase();});
+  if(existing) {
+    if(String(existing.pin)!==String(pin)) throw new Error('Ese nombre ya está en uso o el PIN no coincide.');
+    if(!s.config.randomRoles&&roleId&&String(roleId)!==existing.roleId) throw new Error('Para retomar este país debes elegir el mismo rol.');
+    // Reconectar solo actualiza la presencia: el estado no cambia y no se guarda.
+    touch_(existing.id);
+    return {code:s.code,playerId:existing.id,state:publicState_(s,existing.id)};
+  }
+  if(s.phase!=='lobby') throw new Error('La partida ya comenzó; reconéctate con tu nombre y PIN.');
+  const chosen=s.config.randomRoles?randomAvailableRole_(s):String(roleId||'');
+  if(!role_(chosen)) throw new Error('Selecciona un personaje válido.');
+  const freeRole=ROLES.some(function(r){return !s.players.some(function(p){return !p.expelled&&p.roleId===r.id;});});
+  if(freeRole&&s.players.some(function(p){return !p.expelled&&p.roleId===chosen;})) throw new Error('Ese personaje ya fue elegido.');
+  const p=initialCountry_(makeId_('p'),name,chosen,pin,false);
+  s.players.push(p);
+  addLog_(s,name+' se unió como '+role_(chosen).name+'.','join');
+  notifyAll_(s,name+' se unió a la partida.','join');
+  touch_(p.id);saveState_(s);
+  return {code:s.code,playerId:p.id,state:publicState_(s,p.id)};
 }
 
 function getAvailableRoles(code) {
@@ -931,19 +812,14 @@ function publicState_(s,viewerId) {
   };
 }
 
-// Sondeo de cada 3 s: lee la caché sin bloqueo y no escribe. Solo toma el bloqueo y guarda si venció un plazo.
-function getGameState(code,playerId,pin) {
+// Sondeo: no escribe nada salvo que haya vencido un plazo. Con knownVersion igual a la versión actual
+// y sin nada que avanzar devuelve {unchanged:true,version} para no reenviar el estado completo.
+function getGameState(code,playerId,pin,knownVersion) {
   assertCode_(code);
-  let s=readState_();if(!s)throw new Error('No hay una sala activa.');
-  let me=session_(s,playerId,pin);touch_(me.id);
-  if(needsAdvance_(s)) {
-    // Otro sondeo ya está avanzando: se devuelve lo leído y el cambio llega en el siguiente sondeo.
-    const lock=LockService.getScriptLock();if(!lock.tryLock(500))return publicState_(s,me.id);
-    try {
-      s=readState_(true);if(!s)throw new Error('No hay una sala activa.');
-      me=session_(s,playerId,pin);advanceSave_(s);
-    } finally {lock.releaseLock();}
-  }
+  const s=readState_();if(!s)throw new Error('No hay una sala activa.');
+  const me=session_(s,playerId,pin);touch_(me.id);
+  if(needsAdvance_(s))advanceSave_(s);
+  if(!cur.write&&knownVersion!=null&&knownVersion!==''&&Number(knownVersion)===int_(s.version,0))return {unchanged:true,version:s.version};
   return publicState_(s,me.id);
 }
 // Refleja las condiciones de advance_: true solo si hay algo que avanzar (plazo vencido, todos listos o votos completos).
@@ -959,7 +835,7 @@ function needsAdvance_(s) {
   if(s.phase==='summary')return (!daily&&allReady_(s))||t>=(s.summaryEndsAt||0);
   return false;
 }
-// Avanza y guarda solo si el estado cambió. Llamar con el bloqueo tomado.
+// Avanza y anota el guardado solo si el estado cambió.
 function advanceSave_(s) {
   const before=JSON.stringify(s);
   advance_(s);
@@ -972,7 +848,7 @@ function advanceSave_(s) {
 function eventTypeFor_(p) {
   const affinity=EVENT_AFFINITY[p.roleId]||{frequent:[]};const bag=[];
   Object.keys(EVENTS).forEach(function(id){const weight=affinity.frequent.indexOf(id)>=0?2:1;for(let i=0;i<weight;i++)bag.push(id);});
-  return bag[Math.floor(Math.random()*bag.length)];
+  return bag[Math.floor(random_()*bag.length)];
 }
 function ensureEvents_(s,p) {
   for(let r=2;r<=s.totalRounds;r++) {
@@ -1073,7 +949,7 @@ function applyCatastrophe_(s) {
   // La semana 1 es de calma; desde la 2 hay una catástrofe global distinta de la anterior.
   const previous=s.catastrophe&&s.catastrophe.id;
   const pool=CATASTROPHES.filter(function(c){return c.id!==previous;});
-  const def=pool[Math.floor(Math.random()*pool.length)];
+  const def=pool[Math.floor(random_()*pool.length)];
   s.catastrophe={id:def.id,week:s.round,impacts:{}};
   if(def.crisis)s.crisis=clamp_(s.crisis+def.crisis,0,100);
   s.players.forEach(function(p){
@@ -1153,7 +1029,7 @@ function summaryDuration_(s) {return isDaily_(s)?0:(s.mode==='continuous'?5:0.2)
 function openUN_(s,extraordinary,chosenMotion) {
   if(s.phase!=='action')return;
   const pool=MOTIONS.slice();const agenda=[];
-  while(agenda.length<3&&pool.length){const i=Math.floor(Math.random()*pool.length);agenda.push(motionRecord_(pool.splice(i,1)[0]));}
+  while(agenda.length<3&&pool.length){const i=Math.floor(random_()*pool.length);agenda.push(motionRecord_(pool.splice(i,1)[0]));}
   if(s.players.some(function(p){return !p.expelled&&!p.collapsed&&p.roleId==='desplazados';})&&!agenda.some(function(m){return m.id==='quotas';})) agenda[2]=motionRecord_(MOTIONS.find(function(m){return m.id==='quotas';}));
   if(chosenMotion){const chosen=MOTIONS.find(function(m){return m.id===chosenMotion;});if(chosen&&!agenda.some(function(m){return m.id===chosen.id;}))agenda[0]=motionRecord_(chosen);}
   agenda.forEach(function(m){m.vetoed=false;});
@@ -1431,7 +1307,7 @@ function useAbility_(s,p,data) {
   } else if(id==='recovery') {
     if(p.roleId!=='militar')throw new Error('Solo el Militar puede realizar esta operación.');
     if(['water','food','shelter'].indexOf(data.resource)<0)throw new Error('Elige water, food o shelter para la recuperación.');
-    spendAction_(s,p);abilityCooldown_(s,p,id,3);const die=1+Math.floor(Math.random()*6);
+    spendAction_(s,p);abilityCooldown_(s,p,id,3);const die=1+Math.floor(random_()*6);
     if(die>=3){p[data.resource]+=6;notify_(s,p.id,'Operación: dado '+die+'; +6 '+RES_NAME[data.resource]+'.','ability');}
     else {losePopulation_(p,1,'operation');changeTrust_(p,-1);notify_(s,p.id,'Operación fallida: dado '+die+'; −1 población y −1 confianza.','danger');}
     addLog_(s,p.name+' realizó una Operación de recuperación (dado '+die+').','ability');
@@ -1444,7 +1320,7 @@ function useAbility_(s,p,data) {
   } else if(id==='laboratory') {
     if(p.roleId!=='militar'||p.usedAbilities[id])throw new Error('El laboratorio ya no está disponible.');
     spendAction_(s,p);p.usedAbilities[id]=true;
-    if(Math.random()<0.5){p.tech=clamp_(p.tech+2,0,5);notify_(s,p.id,'Laboratorio: investigación recuperada, +2 tecnología.','ability');}
+    if(random_()<0.5){p.tech=clamp_(p.tech+2,0,5);notify_(s,p.id,'Laboratorio: investigación recuperada, +2 tecnología.','ability');}
     else {losePopulation_(p,3,'laboratory');notify_(s,p.id,'Laboratorio: accidente, −3 población.','danger');}
     addLog_(s,p.name+' exploró el laboratorio abandonado.','ability');
   } else if(id==='publish') {
@@ -1502,7 +1378,7 @@ function createOfferInternal_(s,p,input,skipCost) {
   const promise=input.promise||input.votePromise||null;
   if(kind==='pact'&&(!promise||!promise.motionId||['yes','no','abstain'].indexOf(promise.vote)<0))throw new Error('El pacto necesita motionId y vote.');
   s.offerSeq=(s.offerSeq||0)+1;
-  const offer={id:'offer'+s.offerSeq+'_'+Utilities.getUuid(),fromId:p.id,fromName:p.name,toId:to.id,toName:to.name,kind:kind,give:give,receive:receive,dueRound:dueRound,guarantee:guarantee,guaranteeHeld:false,promise:promise?{motionId:String(promise.motionId),vote:promise.vote}:null,note:String(input.note||'').trim().slice(0,180),status:'pending',createdRound:s.round,createdAt:now_()};
+  const offer={id:'offer'+s.offerSeq+'_'+uuid_(),fromId:p.id,fromName:p.name,toId:to.id,toName:to.name,kind:kind,give:give,receive:receive,dueRound:dueRound,guarantee:guarantee,guaranteeHeld:false,promise:promise?{motionId:String(promise.motionId),vote:promise.vote}:null,note:String(input.note||'').trim().slice(0,180),status:'pending',createdRound:s.round,createdAt:now_()};
   s.offers.unshift(offer);notify_(s,to.id,p.name+' te envió una oferta ('+kind+').','offer');
   return offer;
 }
@@ -1617,7 +1493,7 @@ function applyMotion_(s,motion,result) {
   } else if(motion.id==='geoengineering') {
     yes.forEach(function(p){recordUNContribution_(p,payCost_(p,{water:2,food:2}));});
     s.globalMods.geoUntil=s.round+2;
-    if(Math.random()<0.5){s.globalMods.geoMode='half';notifyAll_(s,'Geoingeniería exitosa: daño global a la mitad durante 3 rondas.','un');}
+    if(random_()<0.5){s.globalMods.geoMode='half';notifyAll_(s,'Geoingeniería exitosa: daño global a la mitad durante 3 rondas.','un');}
     else{s.globalMods.geoMode='harm';s.crisis=clamp_(s.crisis+15,0,100);notifyAll_(s,'Geoingeniería fallida: crisis +15 y daño ×1,5 durante 3 rondas.','danger');}
   } else if(motion.id==='coordinated')s.globalMods.coordinatedUntil=s.round+1;
   else if(motion.id==='sanction') {
@@ -1674,9 +1550,8 @@ function repeatAssembly_(s,p) {
 
 function gameAction(playerId,pin,type,data) {
   data=data||{};type=String(type||'');
-  const lock=LockService.getScriptLock();lock.waitLock(10000);
-  try {
-    const s=readState_(true);if(!s)throw new Error('No hay una sala activa.');
+  const s=readState_();if(!s)throw new Error('No hay una sala activa.');
+  {
     const p=session_(s,playerId,pin);advance_(s);markActivity_(s,p);
     if(type==='configure') {
       if(!p.isHost||s.phase!=='lobby')throw new Error('Solo el anfitrión puede configurar antes de empezar.');
@@ -1742,7 +1617,7 @@ function gameAction(playerId,pin,type,data) {
       if(!p.isHost)throw new Error('Solo el anfitrión puede reiniciar.');restart_(s);
     } else throw new Error('Acción desconocida: '+type+'.');
     advance_(s);if(s.crisis>=100&&s.phase!=='finished')finishGame_(s,'Colapso global');saveState_(s);return publicState_(s,p.id);
-  } finally {lock.releaseLock();}
+  }
 }
 function togglePause_(s,wanted) {
   const pause=wanted===undefined?!s.paused:!!wanted;if(pause===s.paused)return;
@@ -1761,37 +1636,43 @@ function restart_(s) {
   addLog_(s,'El anfitrión reinició la partida. Los jugadores y roles vuelven al lobby.','system');notifyAll_(s,'Partida reiniciada: mismo código, jugadores y roles.','system');
 }
 
-// Sin clientes: un activador de tiempo llama a tick() cada minuto y avanza la fase cuando vence el reloj,
-// aunque nadie tenga la pestaña abierta. Si no vence nada, sale sin bloqueo y sin escribir.
+// Sin clientes: el programador (pg_cron en Supabase o el temporizador del servidor local) llama a tick()
+// y la fase avanza cuando vence el reloj, aunque nadie tenga la pestaña abierta. Si no vence nada, no escribe.
 function tick() {
-  const peek=readState_();if(!peek)return {changed:false,phase:null,round:0};
-  if(!needsAdvance_(peek))return {changed:false,phase:peek.phase,round:peek.round};
-  const lock=LockService.getScriptLock();lock.waitLock(10000);
+  const s=readState_();if(!s)return {changed:false,phase:null,round:0};
+  if(!needsAdvance_(s))return {changed:false,phase:s.phase,round:s.round};
+  const changed=advanceSave_(s);
+  return {changed:changed,phase:s.phase,round:s.round};
+}
+
+const OPS = {createRoom:createRoom,joinRoom:joinRoom,getAvailableRoles:getAvailableRoles,getRoomInfo:getRoomInfo,
+  getGameState:getGameState,gameAction:gameAction,tick:tick,restoreState:restoreState};
+// Ejecuta una operación sobre la sala cargada (o null). Trabaja sobre una copia: si la operación lanza un
+// error, la sala cargada queda intacta y no hay nada que guardar.
+function run(room,fn,args) {
+  if(!Object.prototype.hasOwnProperty.call(OPS,fn))throw new Error('Función desconocida: '+fn+'.');
+  if(cur)throw new Error('El motor ya está ejecutando otra operación.');
+  const loaded=room&&room.state?room:null;
+  cur={room:loaded,state:loaded?normalize_(copy_(loaded.state)):null,presence:Object.assign({},(loaded&&loaded.presence)||{}),touched:[],write:null,kind:null,baseVersion:null};
+  if(cur.state)cur.state.version=int_(loaded.version,int_(cur.state.version,0));
   try {
-    const s=readState_(true);if(!s)return {changed:false,phase:null,round:0};
-    const changed=advanceSave_(s);
-    return {changed:changed,phase:s.phase,round:s.round};
-  } finally {lock.releaseLock();}
+    const result=OPS[fn].apply(null,Array.isArray(args)?args:[]);
+    return {result:result,write:cur.write,touched:cur.touched.slice()};
+  } finally {cur=null;}
 }
-// Ejecutar una vez desde el editor de Apps Script (necesita el permiso de activadores).
-// Medición antes de la sesión: medirGuardado() guarda 10 veces el estado actual y registra los milisegundos.
-// Con la sala de prueba de 20 jugadores, si la media pasa de ~1000 ms conviene espaciar los guardados del chat.
-function medirGuardado() {
-  const lock=LockService.getScriptLock();lock.waitLock(10000);
-  try {
-    const s=readState_(true);if(!s)throw new Error('No hay una sala activa.');
-    const times=[];
-    for(let i=0;i<10;i++){const t=Date.now();saveState_(s);times.push(Date.now()-t);}
-    const avg=Math.round(times.reduce(function(a,b){return a+b;},0)/times.length);
-    const msg='Guardado de '+JSON.stringify(s).length+' caracteres: media '+avg+' ms, máximo '+Math.max.apply(null,times)+' ms ('+times.join(', ')+').';
-    console.log(msg);return msg;
-  } finally {lock.releaseLock();}
+
+return {
+  run:run,
+  operations:Object.keys(OPS),
+  ONLINE_MS:ONLINE_MS,
+  DEFAULT_TIME_ZONE:DEFAULT_TIME_ZONE,
+  // Piezas internas del reglamento, expuestas para las pruebas unitarias.
+  internals:{
+    ROLES:ROLES,EVENTS:EVENTS,CATASTROPHES:CATASTROPHES,MOTIONS:MOTIONS,
+    normalize_:normalize_,normalizeConfig_:normalizeConfig_,initialCountry_:initialCountry_,
+    applyCatastrophe_:applyCatastrophe_,settlePopulation_:settlePopulation_,sessionPointsFor_:sessionPointsFor_,
+    objectiveConditions_:objectiveConditions_,openUN_:openUN_,needsAdvance_:needsAdvance_,nextDeadline_:nextDeadline_,
+    backupKey_:backupKey_,localDate_:localDate_,zonedMidnight_:zonedMidnight_,nextLocalMidnight_:nextLocalMidnight_,daysBetween_:daysBetween_
+  }
+};
 }
-// Ejecutar una vez desde el editor de Apps Script (necesita el permiso de activadores).
-function installTicker() {
-  if(typeof ScriptApp==='undefined')throw new Error('installTicker solo funciona en Google Apps Script.');
-  ScriptApp.getProjectTriggers().forEach(function(t){if(t.getHandlerFunction()==='tick')ScriptApp.deleteTrigger(t);});
-  ScriptApp.newTrigger('tick').timeBased().everyMinutes(1).create();
-  return 'Activador instalado: tick() cada minuto.';
-}
-function instalarActivador() { return installTicker(); }

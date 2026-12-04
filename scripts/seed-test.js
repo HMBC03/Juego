@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { stateJsonFromStore } = require('./drive-mock');
+const { readActiveState } = require('./file-store');
 
 const ROOT = path.join(__dirname, '..');
 const STATE_FILE = process.env.STATE_FILE || path.join(ROOT, '.dev-state.json');
@@ -21,21 +21,9 @@ const TESTERS = [
   { roleId: 'periodista', name: 'Test Periodista', pin: '1010' }
 ];
 
-function readLocalState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); }
-  catch (e) { return {}; }
-}
-
 function localRoom() {
-  const raw = readLocalState();
-  const json = stateJsonFromStore(raw);
-  if (!json) return { code: '', players: [] };
-  try {
-    const s = JSON.parse(json);
-    return { code: raw.ROOM_CODE || s.code || '', players: s.players || [] };
-  } catch (e) {
-    return { code: '', players: [] };
-  }
+  const s = readActiveState(STATE_FILE);
+  return s ? { code: s.code || '', players: s.players || [] } : { code: '', players: [] };
 }
 
 async function api(fn, args) {
@@ -84,7 +72,7 @@ async function main() {
     }
   }
 
-  const finalState = JSON.parse(stateJsonFromStore(readLocalState()));
+  const finalState = readActiveState(STATE_FILE);
   const players = finalState.players.filter(p => !p.expelled);
   const creds = players.map(p => ({
     name: p.name,
@@ -104,7 +92,7 @@ async function main() {
 
   const out = {
     roomCode: finalState.code,
-    phase: (JSON.parse(stateJsonFromStore(readLocalState())) || {}).phase,
+    phase: (readActiveState(STATE_FILE) || {}).phase,
     baseUrl: BASE_URL,
     players: creds
   };

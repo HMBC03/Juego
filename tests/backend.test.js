@@ -1,11 +1,13 @@
-﻿const fs = require('fs');
 const path = require('path');
-const vm = require('vm');
-const { makeDriveApp } = require('../scripts/drive-mock');
-const store = {};
-const cacheStore = {};
-const drive = {};
-const counters = { driveWrites: 0 };
+const { pathToFileURL } = require('url');
+const { createMemoryStore } = require('../scripts/file-store');
+
+(async () => {
+const shared = path.join(__dirname, '..', 'supabase', 'functions', '_shared');
+const { createEngine } = await import(pathToFileURL(path.join(shared, 'engine.js')).href);
+const apiModule = await import(pathToFileURL(path.join(shared, 'api.js')).href);
+const { createApi } = apiModule;
+
 let uid = 0;
 let randomSeed = 2080;
 const deterministicMath = Object.create(Math);
@@ -13,34 +15,32 @@ deterministicMath.random = () => {
   randomSeed = (randomSeed * 1664525 + 1013904223) >>> 0;
   return randomSeed / 4294967296;
 };
-const properties = {
-  getProperty: key => (key in store ? store[key] : null),
-  setProperty: (key, value) => { store[key] = String(value); },
-  deleteProperty: key => { delete store[key]; }
-};
-const ctx = {
-  console,
-  Math: deterministicMath,
-  PropertiesService: { getScriptProperties: () => properties },
-  CacheService: { getScriptCache: () => ({
-    get: key => (key in cacheStore ? cacheStore[key] : null),
-    put: (key, value) => { cacheStore[key] = String(value); },
-    getAll: keys => { const out = {}; keys.forEach(k => { if (k in cacheStore) out[k] = cacheStore[k]; }); return out; },
-    putAll: map => { Object.keys(map).forEach(k => { cacheStore[k] = String(map[k]); }); },
-    remove: key => { delete cacheStore[key]; },
-    removeAll: keys => keys.forEach(k => { delete cacheStore[k]; })
-  }) },
-  DriveApp: makeDriveApp(drive, () => { counters.driveWrites++; }),
-  LockService: { getScriptLock: () => ({ waitLock() {}, tryLock() { return true; }, releaseLock() {} }) },
-  Utilities: {
-    formatDate: () => '12:00:00',
-    getUuid: () => 'id-' + (++uid)
-  },
-  Session: { getScriptTimeZone: () => 'UTC', getEffectiveUser: () => ({ getEmail: () => 'dueno@example.com' }), getActiveUser: () => ({ getEmail: () => activeEmail }) }
-};
-let activeEmail = 'dueno@example.com';
-vm.createContext(ctx);
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8'), ctx, { filename: 'Code.gs' });
+// Reloj controlable: por defecto el real; el bloque diario lo sustituye por un reloj fijo.
+let nowFn = () => Date.now();
+const engineDeps = { now: () => nowFn(), random: () => deterministicMath.random(), uuid: () => 'id-' + (++uid), defaultTimeZone: 'America/Bogota' };
+const engine = createEngine(engineDeps);
+const internals = engine.internals;
+
+// Base de datos síncrona mínima para las pruebas de reglas: aplica lo que el motor pide guardar
+// con la misma semántica que el almacén (versión = anterior + 1, una sala activa).
+const db = { room: null, saves: 0, snapshots: [] };
+const counters = { saves: 0 };
+function callEngine(fn, args) {
+  const out = engine.run(db.room, fn, args);
+  if (out.write) {
+    const w = out.write;
+    if (w.kind === 'save' && (!db.room || db.room.version !== w.version - 1)) throw new Error('conflicto de versión en el arnés');
+    const presence = w.kind === 'save' && db.room ? db.room.presence : {};
+    db.room = { code: w.code, state: JSON.parse(JSON.stringify(w.state)), version: w.version, presence, nextDeadlineAt: w.nextDeadlineAt };
+    counters.saves++;
+    if (w.snapshotReason) db.snapshots.push({ reason: w.snapshotReason, round: w.state.round, phase: w.state.phase });
+  }
+  if (db.room) out.touched.forEach(id => { db.room.presence[id] = nowFn(); });
+  return JSON.parse(JSON.stringify(out.result === undefined ? null : out.result));
+}
+const ctx = {};
+engine.operations.forEach(fn => { ctx[fn] = function () { return callEngine(fn, Array.from(arguments)); }; });
+Object.assign(ctx, internals);
 
 let failures = 0;
 function assert(condition, message) {
@@ -250,12 +250,10 @@ assert(state.own.water === 10 && state.own.tech === 0, 'restart resets country e
 // ---------------------------------------------------------------------------
 // v1.2: sesión continua, confianza negociable, catástrofe semanal, mercado, ONU explicada, misiones y población
 // ---------------------------------------------------------------------------
-const run = src => vm.runInContext(src, ctx);
-const clearStateCache = () => Object.keys(cacheStore).filter(k => k.startsWith('st_')).forEach(k => delete cacheStore[k]);
-const stateFile = () => drive.files[store.STATE_FILE_ID];
-const raw = () => JSON.parse(stateFile().content);
-const saveRaw = s => { stateFile().content = JSON.stringify(s); clearStateCache(); };
-const resetAll = () => { [store, cacheStore].forEach(o => Object.keys(o).forEach(key => delete o[key])); drive.files = {}; drive.folders = {}; };
+const run = name => internals[name];
+const raw = () => JSON.parse(JSON.stringify(db.room.state));
+const saveRaw = s => { db.room.state = JSON.parse(JSON.stringify(s)); };
+const resetAll = () => { db.room = null; db.snapshots = []; };
 const rawPlayer = (s, who) => s.players.find(p => p.id === who.id);
 const realRandom = deterministicMath.random;
 resetAll();
@@ -435,72 +433,44 @@ assert(state.round === 4 && state.phase === 'action', 'a state saved before v1.2
 const resumed = ctx.joinRoom(code2, 'Ana', '', '5001');
 assert(resumed.playerId === P.id, 'a registered player can reconnect with code, name and PIN without choosing a role');
 
-// Estado en Drive + caché por trozos.
+// Guardado por versión: los sondeos sin plazo vencido no escriben; el primero tras el plazo guarda una vez.
 const legacy = raw();
-assert(stateFile() && stateFile().name === '2080 · estado.json' && !('STATE' in store), 'state lives in a Drive JSON file and not in PropertiesService');
-resetAll();
-store.ROOM_CODE = legacy.code; store.STATE = JSON.stringify(legacy);
-state = see(P);
-assert(state.round === legacy.round && !('STATE' in store) && store.STATE_FILE_ID && raw().code === code2, 'old STATE property migrates to Drive and is deleted');
-
-let v0 = raw().version, w0 = counters.driveWrites;
+let v0 = raw().version, w0 = counters.saves;
 for (let i = 0; i < 5; i++) state = see(P);
-assert(raw().version === v0 && counters.driveWrites === w0 && state.round === legacy.round, 'polls with no deadline passed neither save nor write Drive');
-clearStateCache();
-state = see(P);
-assert(state.round === legacy.round && cacheStore.st_meta && counters.driveWrites === w0, 'a cache miss refills from Drive without writing');
-s2 = raw(); s2.pad = 'x'.repeat(200000) + 'é'; saveRaw(s2);
-see(P);
-assert(JSON.parse(cacheStore.st_meta).n >= 3 && Object.keys(cacheStore).filter(k => k.startsWith('st_' + s2.version + '_')).every(k => cacheStore[k].length <= 90000), 'a large state is split into chunks of at most 90000 chars');
-assert(ctx.readState_().pad === s2.pad, 'a multi-chunk state round-trips through the cache');
-delete s2.pad; saveRaw(s2);
+assert(raw().version === v0 && counters.saves === w0 && state.round === legacy.round, 'polls with no deadline passed do not save');
+assert(state.version === v0 && db.room.version === v0, 'the public state reports the stored version');
+const unchanged = ctx.getGameState(code2, P.id, P.pin, v0);
+assert(unchanged.unchanged === true && unchanged.version === v0 && unchanged.own === undefined, 'getGameState with the current knownVersion answers {unchanged:true}');
+assert(ctx.getGameState(code2, P.id, P.pin, v0 - 1).own, 'an older knownVersion receives the full state');
+assert(db.room.presence[P.id] > 0 && see(E).players.find(p => p.id === P.id).online, 'polls update presence and other players see the country online');
+assert(raw().version === v0, 'presence updates do not bump the state version');
 
 s2 = raw(); s2.roundEndsAt = Date.now() - 1; saveRaw(s2);
-v0 = raw().version; w0 = counters.driveWrites;
-state = see(P);
-assert(state.phase === 'summary' && raw().version === v0 + 1 && counters.driveWrites === w0 + 1, 'the first poll after the deadline advances and saves once');
+v0 = raw().version; w0 = counters.saves;
+state = ctx.getGameState(code2, P.id, P.pin, v0);
+assert(state.phase === 'summary' && !state.unchanged && raw().version === v0 + 1 && counters.saves === w0 + 1, 'the first poll after the deadline advances and saves once, even with knownVersion');
 see(P); see(E);
 assert(raw().version === v0 + 1, 'later polls do not save again');
+assert(db.room.nextDeadlineAt === raw().summaryEndsAt, 'the save reports the next deadline of the current phase');
 
 s2 = raw(); s2.unBackup = { stale: true }; saveRaw(s2);
+db.snapshots = [];
 play(P, 'ready'); play(E, 'ready'); state = play(F, 'ready');
-const backups = ctx.listarRespaldos();
-assert(state.round === legacy.round + 1 && backups.length === 1 && backups[0].name.includes('-r' + state.round + '-'), 'a new round writes one backup to the backup folder');
+assert(state.round === legacy.round + 1 && db.snapshots.length === 1 && db.snapshots[0].reason === 'r' + state.round, 'a new round asks the store for one snapshot (r<round>)');
 assert(raw().unBackup === null, 'unBackup is cleared when a new round starts');
-s2 = raw(); s2.crisis = 77; saveRaw(s2);
-const restoredMsg = ctx.restaurarRespaldo();
-assert(restoredMsg.includes('Respaldo restaurado') && raw().crisis !== 77 && raw().round === state.round && raw().paused && ctx.roomCode_() === code2, 'restaurarRespaldo() restores the newest backup paused');
-
-// Review v1: un trozo expulsado se repone en el siguiente sondeo; una caché desfasada no pisa Drive bajo bloqueo.
-see(P); v0 = JSON.parse(cacheStore.st_meta).v; delete cacheStore['st_' + v0 + '_0'];
-see(P);
-assert(cacheStore['st_' + v0 + '_0'] && JSON.parse(cacheStore.st_meta).v === v0, 'a poll refills an evicted chunk of the same version');
-const staleCache = Object.fromEntries(Object.entries(cacheStore).filter(([k]) => k.startsWith('st_')));
-play(P, 'chat', { channel: 'public', text: 'Mensaje que no debe perderse' });
-clearStateCache(); Object.assign(cacheStore, staleCache);
-play(E, 'chat', { channel: 'public', text: 'Segundo mensaje' });
-assert(raw().chats.some(c => c.text === 'Mensaje que no debe perderse') && raw().chats.some(c => c.text === 'Segundo mensaje'), 'a locked action ignores a stale cache and starts from Drive');
-
-// cerrarSala(): libera la sala única desde el editor, con copia en respaldos.
-throws(() => ctx.createRoom('Otra', 'medico', '9999', {}), 'cerrarSala', 'createRoom with an active room names cerrarSala');
-const oldFileId = store.STATE_FILE_ID;
-activeEmail = '';
-throws(() => ctx.cerrarSala(), 'editor', 'cerrarSala() refuses web visitors who are not the project owner');
-assert(ctx.roomCode_() && store.STATE_FILE_ID === oldFileId, 'a refused cerrarSala() leaves the room intact');
-activeEmail = 'dueno@example.com';
-const closeMsg = ctx.cerrarSala();
-assert(closeMsg.includes('cerrada') && !ctx.roomCode_() && !store.STATE_FILE_ID && !store.STATE_VERSION && drive.files[oldFileId].trashed && !cacheStore.st_meta && ctx.readState_() === null && !ctx.getRoomInfo().active, 'cerrarSala() trashes the state file and clears the room code, properties and cache');
-assert(ctx.listarRespaldos()[0].name.includes('-cerrada-'), 'cerrarSala() keeps a copy in the backup folder');
-const fresh = ctx.createRoom('Otra', 'medico', '9999', {});
-assert(fresh.code && ctx.roomCode_() === fresh.code && raw().players.length === 1, 'a new room can be created after cerrarSala()');
-assert(ctx.cerrarSala().includes('cerrada') && ctx.cerrarSala() === 'No había ninguna sala activa.', 'cerrarSala() is safe to run twice');
+play(P, 'chat', { channel: 'public', text: 'Sin copia extra' });
+assert(db.snapshots.length === 1, 'ordinary actions inside a round do not ask for a reason snapshot');
+throws(() => ctx.createRoom('Otra', 'medico', '9999', {}), 'closeRoom', 'createRoom with an active room names the closeRoom admin function');
+const failedVersion = raw().version;
+throws(() => play(P, 'produce', { resource: 'nada' }), '', 'an invalid action is rejected');
+assert(raw().version === failedVersion, 'a rejected action does not save a half-applied state');
+throws(() => engine.run(db.room, 'saveState_', []), 'desconocida', 'the engine only runs its public operations');
 
 // ---------------------------------------------------------------------------
 // v1.3: partida diaria (1 ronda por día en America/Bogota hasta la fecha final) y sin mínimo de países.
 // ---------------------------------------------------------------------------
-const realNow = ctx.now_;
 let clock = Date.parse('2026-12-03T22:00:00-05:00');
-ctx.now_ = () => clock;
+nowFn = () => clock;
 const at = isoText => Date.parse(isoText);
 resetAll();
 const dflt = ctx.createRoom('Rosa', 'medico', '7001', {});
@@ -646,7 +616,168 @@ throws(() => ctx.gameAction(stale.playerId, '7001', 'start', {}), 'fecha final',
 const liveCfg = ctx.gameAction(stale.playerId, '7001', 'configure', { config: { mode: 'live', totalRounds: 4, roundMinutes: 10 } });
 assert(liveCfg.config.mode === 'live' && liveCfg.totalRounds === 4 && liveCfg.config.endDate === undefined, 'the host can switch a daily lobby to live mode');
 resetAll();
-ctx.now_ = realNow;
+nowFn = () => Date.now();
+
+// ---------------------------------------------------------------------------
+// Capa api.js + almacén en memoria: versión optimista, reintentos, copias, administración y secretos.
+// ---------------------------------------------------------------------------
+async function rejects(promise, needle, message) {
+  const out = await promise;
+  assert(out && out.ok === false && (!needle || String(out.error).includes(needle)), message + ' [' + (out && (out.error || 'ok')) + ']');
+  return out;
+}
+let apiClock = Date.parse('2026-12-03T15:00:00Z');
+nowFn = () => apiClock;
+const memStore = createMemoryStore({ now: () => apiClock });
+const secrets = { adminSecret: 'admin-secreto-largo', cronSecret: 'cron-secreto-largo' };
+const api = createApi({ store: memStore, engineDeps, secrets, sleep: async () => {} });
+const ADMIN = { adminSecret: secrets.adminSecret };
+const CRON = { cronSecret: secrets.cronSecret };
+const ok = async (fn, args, auth) => {
+  const out = await api.handle({ fn, args, auth });
+  if (!out.ok) throw new Error(fn + ': ' + out.error);
+  return out.result;
+};
+assert(Object.keys(apiModule).includes('createApi'), 'api.js exports createApi');
+assert((await ok('getRoomInfo', [])).active === false, 'getRoomInfo without a room reports no active room');
+const made = await ok('createRoom', ['Nora', 'medico', '8001', { mode: 'live', totalRounds: 4, roundMinutes: 10 }]);
+const N = { id: made.playerId, pin: '8001' };
+let row = await memStore.loadActive();
+assert(row && row.code === made.code && row.version === 1 && row.state.version === 1, 'createRoom stores the room with version 1');
+assert(memStore.snapshots.length === 1, 'the first save of a room keeps one hourly snapshot');
+const O = { id: (await ok('joinRoom', [made.code, 'Omar', 'agricultor', '8002'])).playerId, pin: '8002' };
+row = await memStore.loadActive();
+assert(row.version === 2 && row.presence[O.id] === apiClock && row.presence[N.id] === apiClock, 'joinRoom bumps the version and records presence');
+
+// Lecturas sin escritura.
+let commits = memStore.stats.commits;
+await ok('getRoomInfo', []);
+await ok('getAvailableRoles', [made.code]);
+let polled = await ok('getGameState', [made.code, N.id, N.pin]);
+await ok('joinRoom', [made.code, 'Omar', '', '8002']);
+assert(memStore.stats.commits === commits && (await memStore.loadActive()).version === 2, 'read-only calls and reconnections never commit the state');
+let same = await ok('getGameState', [made.code, N.id, N.pin, polled.version]);
+assert(same.unchanged === true && same.version === 2, 'getGameState(knownVersion) answers {unchanged:true} through the API');
+assert(memStore.stats.touches >= 3, 'presence-only writes use store.touch');
+await rejects(api.handle({ fn: 'getGameState', args: [made.code, N.id, '0000'] }), 'Sesión inválida', 'a wrong PIN is rejected by the API');
+
+// Conflicto de versión: otra petición guarda entre la carga y el commit; se recarga y se repite sin perder nada.
+const realCommit = memStore.commit;
+let injected = false;
+memStore.commit = async function (args) {
+  if (!injected) {
+    injected = true;
+    await api.handle({ fn: 'gameAction', args: [O.id, O.pin, 'chat', { channel: 'public', text: 'Mensaje de Omar' }] });
+  }
+  return realCommit.call(this, args);
+};
+const conflictsBefore = memStore.stats.conflicts;
+const raced = await api.handle({ fn: 'gameAction', args: [N.id, N.pin, 'chat', { channel: 'public', text: 'Mensaje de Nora' }] });
+memStore.commit = realCommit;
+row = await memStore.loadActive();
+assert(raced.ok && memStore.stats.conflicts === conflictsBefore + 1, 'a stale-version commit is detected and the action is retried');
+assert(row.state.chats.some(c => c.text === 'Mensaje de Omar') && row.state.chats.some(c => c.text === 'Mensaje de Nora') && row.version === 4, 'no chat message is lost when two actions race');
+memStore.commit = async () => false;
+await rejects(api.handle({ fn: 'gameAction', args: [N.id, N.pin, 'chat', { channel: 'public', text: 'Nunca entra' }] }), 'Hay mucho tráfico', 'after 5 conflicts the API answers a Spanish busy error');
+memStore.commit = realCommit;
+assert(!(await memStore.loadActive()).state.chats.some(c => c.text === 'Nunca entra'), 'a failed action leaves the stored state unchanged');
+
+// tick() del programador.
+await rejects(api.handle({ fn: 'tick', args: [] }), 'No autorizado', 'tick without the cron secret is refused');
+await rejects(api.handle({ fn: 'tick', args: [], auth: { cronSecret: 'otro' } }), 'No autorizado', 'tick with a wrong cron secret is refused');
+await ok('gameAction', [N.id, N.pin, 'start', {}]);
+row = await memStore.loadActive();
+assert(row.state.phase === 'action' && memStore.snapshots.some(x => x.reason === 'r1'), 'starting the game stores an r1 snapshot');
+assert(memStore.data.games[made.code].nextDeadlineAt === row.state.roundEndsAt, 'the store receives the next deadline for the scheduler');
+commits = memStore.stats.commits;
+let t = await ok('tick', [], CRON);
+assert(!t.changed && memStore.stats.commits === commits, 'tick() does not commit when nothing is due');
+polled = await ok('getGameState', [made.code, N.id, N.pin, row.version]);
+assert(polled.unchanged && memStore.stats.commits === commits, 'polls with no deadline passed do not commit');
+apiClock = row.state.roundEndsAt + 1000;
+t = await ok('tick', [], CRON);
+row = await memStore.loadActive();
+assert(t.changed && row.state.phase !== 'action' && memStore.stats.commits === commits + 1, 'tick() advances an expired round without clients and commits once');
+t = await ok('tick', [], CRON);
+assert(!t.changed && memStore.stats.commits === commits + 1, 'a second tick right after is idle');
+const deadlineSnaps = memStore.snapshots.length;
+apiClock += 2 * 3600000;
+const viaPoll = await ok('getGameState', [made.code, N.id, N.pin, row.version]);
+assert(!viaPoll.unchanged && viaPoll.version > row.version, 'the first poll after a deadline commits and returns the new state');
+assert(memStore.snapshots.length > deadlineSnaps, 'a commit more than one hour after the last snapshot keeps another copy');
+const hourly = memStore.snapshots.length;
+await ok('gameAction', [N.id, N.pin, 'chat', { channel: 'public', text: 'Hola' }]);
+assert(memStore.snapshots.length === hourly, 'changes within the hour do not add more snapshots');
+
+// Hasta el final: copia 'fin'.
+for (let i = 0; i < 40 && (await memStore.loadActive()).state.phase !== 'finished'; i++) {
+  const st = (await memStore.loadActive()).state;
+  apiClock = Math.max(apiClock, (st.phase === 'un' ? st.un.endsAt : st.phase === 'summary' ? st.summaryEndsAt : st.roundEndsAt) + 1000);
+  await ok('tick', [], CRON);
+}
+row = await memStore.loadActive();
+assert(row.state.phase === 'finished' && memStore.snapshots.some(x => x.reason === 'fin') && memStore.data.games[made.code].nextDeadlineAt === null, 'finishing the game stores a fin snapshot and clears the deadline');
+
+// Administración con secreto.
+for (const fn of ['listBackups', 'restoreBackup', 'closeRoom', 'exportData', 'importState']) {
+  await rejects(api.handle({ fn, args: [] }), 'No autorizado', fn + ' without the admin secret is refused');
+  await rejects(api.handle({ fn, args: [], auth: { adminSecret: 'admin-secreto-larga' } }), 'No autorizado', fn + ' with a wrong admin secret is refused');
+}
+const noSecretApi = createApi({ store: memStore, engineDeps, secrets: {} });
+await rejects(noSecretApi.handle({ fn: 'exportData', args: [], auth: { adminSecret: '' } }), 'no está configurada', 'admin functions are disabled when no admin secret is configured');
+await rejects(noSecretApi.handle({ fn: 'tick', args: [], auth: { cronSecret: undefined } }), 'no está configurado', 'tick is disabled when no cron secret is configured');
+await rejects(api.handle({ fn: 'restoreState', args: [{}] }), 'no permitida', 'internal engine operations are not callable from outside');
+await rejects(api.handle({ fn: 'constructor', args: [] }), 'no permitida', 'unknown functions are refused');
+assert(apiModule.safeEqual('abc', 'abc') && !apiModule.safeEqual('abc', 'abd') && !apiModule.safeEqual('', '') && !apiModule.safeEqual('abc', 'abcd'), 'safeEqual compares secrets exactly');
+
+const list = await ok('listBackups', [], ADMIN);
+assert(list.length >= 3 && list.every(x => x.id && x.reason !== undefined && x.state === undefined) && list[0].createdAt >= list[list.length - 1].createdAt, 'listBackups returns snapshot metadata, newest first, without state');
+const r1 = list.find(x => x.reason === 'r1');
+const restored = await ok('restoreBackup', [r1.id], ADMIN);
+row = await memStore.loadActive();
+assert(restored.round === 1 && row.state.round === 1 && row.state.phase === 'action' && row.state.paused && row.code === made.code, 'restoreBackup(id) restores that snapshot paused');
+assert(row.version === restored.version && memStore.snapshots[memStore.snapshots.length - 1].reason === 'restaurada', 'a restore bumps the version and keeps a restaurada snapshot');
+await ok('gameAction', [N.id, N.pin, 'pause', { paused: false }]);
+await ok('gameAction', [N.id, N.pin, 'chat', { channel: 'public', text: 'Después de restaurar' }]);
+const newestBefore = (await memStore.listSnapshots(made.code, 1))[0];
+const newest = await ok('restoreBackup', [], ADMIN);
+row = await memStore.loadActive();
+assert(newest.snapshotId === newestBefore.id && newestBefore.reason === 'restaurada', 'restoreBackup() without id restores the newest snapshot');
+assert(row.state.paused && !row.state.chats.some(c => c.text === 'Después de restaurar'), 'the restored newest snapshot is paused until the host resumes');
+
+const exported = await ok('exportData', [], ADMIN);
+assert(exported.games.length === 1 && exported.snapshots.length === memStore.snapshots.length && exported.games[0].state.players.length === 2, 'exportData returns every game and snapshot');
+
+const closed = await ok('closeRoom', [], ADMIN);
+assert(closed.closed && !(await ok('getRoomInfo', [])).active && memStore.data.games[made.code] && memStore.data.games[made.code].active === false, 'closeRoom marks the room inactive and keeps its row');
+assert(memStore.snapshots[memStore.snapshots.length - 1].reason === 'cerrada', 'closeRoom keeps a cerrada snapshot');
+assert((await ok('closeRoom', [], ADMIN)).closed === false, 'closeRoom is safe to run twice');
+const second = await ok('createRoom', ['Otra', 'gobierno', '8101', { mode: 'live', totalRounds: 3, roundMinutes: 5 }]);
+assert(second.code && (await memStore.loadActive()).code === second.code, 'a new room can be created after closeRoom');
+
+// Importar un estado tipo Apps Script ('2080 · estado.json').
+const appsScriptState = JSON.parse(JSON.stringify(exported.games[0].state));
+appsScriptState.code = '135790'; appsScriptState.version = 37; appsScriptState.phase = 'action'; appsScriptState.paused = false; appsScriptState.roundEndsAt = apiClock + 3600000;
+delete appsScriptState.catastrophe;
+await rejects(api.handle({ fn: 'importState', args: ['{"no":"es una partida"}'], auth: ADMIN }), 'estado de partida', 'importState rejects JSON that is not a game state');
+await rejects(api.handle({ fn: 'importState', args: ['no es json'], auth: ADMIN }), 'JSON', 'importState rejects invalid JSON');
+const imported = await ok('importState', [JSON.stringify(appsScriptState)], ADMIN);
+row = await memStore.loadActive();
+assert(imported.code === '135790' && row.code === '135790' && row.version === 38 && row.state.paused, 'importState activates the imported game paused with a higher version');
+assert(memStore.data.games[second.code].active === false && memStore.snapshots.some(x => x.code === second.code && x.reason === 'cerrada'), 'importState closes the previous active room with a snapshot first');
+assert(memStore.snapshots[memStore.snapshots.length - 1].reason === 'importada' && row.state.catastrophe === null, 'the import is normalized and stored with an importada snapshot');
+const importedHost = row.state.players.find(p => p.isHost);
+assert((await ok('getGameState', ['135790', importedHost.id, String(importedHost.pin)])).paused, 'imported players keep their PINs');
+
+// Copias: como máximo 500 por sala.
+const pruneStore = createMemoryStore({ now: () => apiClock });
+await pruneStore.createRoom('111111', { code: '111111', version: 1, players: [], round: 0, phase: 'lobby' }, {});
+for (let v = 1; v <= 505; v++) await pruneStore.commit({ code: '111111', expectedVersion: v, version: v + 1, state: { code: '111111', version: v + 1, players: [] }, nextDeadlineAt: null, snapshotReason: 'r' + v });
+assert(pruneStore.snapshots.length === 500 && pruneStore.snapshots.every(x => x.reason !== 'r1'), 'the store keeps only the newest 500 snapshots per room');
+assert(!(await pruneStore.commit({ code: '111111', expectedVersion: 3, version: 4, state: {}, nextDeadlineAt: null })), 'commit with a stale expectedVersion returns false');
+assert(!(await pruneStore.createRoom('222222', { code: '222222', version: 1, players: [] }, {})), 'createRoom fails while another room is active');
+nowFn = () => Date.now();
 
 console.log(failures === 0 ? 'BACKEND TESTS PASSED' : 'BACKEND TESTS FAILED: ' + failures);
 process.exit(failures === 0 ? 0 : 1);
+})().catch(error => { console.error('TEST CRASH:', error); process.exit(1); });

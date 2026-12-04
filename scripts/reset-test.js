@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { stateJsonFromStore } = require('./drive-mock');
+const { readActiveState } = require('./file-store');
 
 const ROOT = path.join(__dirname, '..');
 const STATE_FILE = process.env.STATE_FILE || path.join(ROOT, '.dev-state.json');
@@ -8,15 +8,8 @@ const OUT_FILE = path.join(ROOT, '.dev-test-users.json');
 const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:' + (process.env.PORT || 3000);
 const TARGET = Number(process.env.TARGET || 20);
 
-function readRaw() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); }
-  catch (e) { return {}; }
-}
 function localState() {
-  const raw = readRaw();
-  const json = stateJsonFromStore(raw);
-  if (!json) return null;
-  try { return JSON.parse(json); } catch (e) { return null; }
+  return readActiveState(STATE_FILE);
 }
 async function api(fn, args) {
   let res;

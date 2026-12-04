@@ -1,3 +1,12 @@
 node_modules/
 .dev-state.json
+.dev-state.snapshots.json
+.dev-state.json.v1.bak
+*.tmp
 .dev-test-users.json
+.env
+.env.*
+!.env.example
+supabase/functions/.env
+supabase/.temp/
+backups/
