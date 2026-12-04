@@ -67,16 +67,17 @@ Cada regla lleva un código R-3.x y cita entre paréntesis los parámetros P-xx 
 - **R-3.2 Visibilidad.** Son públicos la población, la confianza, la tecnología, el rol y los contadores de tratos. Son privados el agua, los alimentos y los refugios exactos; los demás solo ven un nivel (Crítico, Bajo, Estable o Alto).
 - **R-3.3 Fases de la ronda.** Cada ronda es una semana del año 2080. (1) Evento propio y catástrofe semanal, que se omiten en la ronda 1 (semana de calma); (2) pronóstico del evento de la ronda siguiente; (3) ventana de acción, con trueque, chat y habilidades; (4) cierre automático. Cada jugador pulsa **Terminar ronda** cuando acabe; la ronda cierra en cuanto todos los países vivos (no colapsados ni expulsados) la terminan. Los países abandonados, en piloto automático, cuentan como terminados para que un ausente no bloquee al resto. P-06 solo es un respaldo de tiempo. El resumen de cierre también avanza en cuanto todos los vivos pulsan Terminar ronda. Esto vale para los modos en vivo y continuo; en la partida diaria (R-3.3b) Terminar ronda no adelanta la ronda.
 - **R-3.3b Partida diaria.** El modo por defecto es la partida diaria (P-06b): el anfitrión elige una fecha final (por defecto el próximo 15 de diciembre, como máximo 60 días después de hoy) y se juega 1 ronda por día natural en la zona horaria de la sala (America/Bogota). La ronda N es el día N contado desde el día de inicio y cada ronda cierra sola a medianoche; la partida termina a las 00:00 de la fecha final (para el 15 de diciembre, el 14 a las 24:00) y se muestra el ranking global. El número de rondas se calcula con las fechas al comenzar. En los días de ONU la ventana de acción termina a las 18:00, la ONU vota de 18:00 a 23:00 y de 23:00 a 24:00 queda visible el cierre de la ronda, cuando la Líder comunitaria puede convocar la Asamblea (la votación repetida cierra a medianoche). Los días sin ONU la ronda siguiente empieza a medianoche sin pausa; cada jugador ve el resumen del último cierre una vez al volver a abrir el juego. **Terminar ronda** solo avisa a los demás que ya terminaste por hoy y el anfitrión no puede cerrar la ronda antes; si pausa y reanuda, el plazo vuelve a ser la próxima medianoche. Si el activador falla y pasan días sin cierre, la ronda salta al día del calendario y queda registrado en las noticias. El modo en vivo (minutos por ronda) sigue disponible para pruebas rápidas. En producción, un activador de tiempo ejecuta `tick()` cada minuto y cierra la fase vencida aunque nadie tenga la partida abierta; se instala una vez ejecutando `installTicker()` desde el editor de Apps Script.
-- **R-3.4 Acciones.** Cada jugador dispone de P-14 acciones por ronda y puede repetirlas.
+- **R-3.3c Borrar sala.** Solo hay una sala activa a la vez. El anfitrión puede borrarla en cualquier fase con el botón **Borrar sala** (en el lobby, en la barra de la ronda y en el resultado final), tras confirmar. La sala se cierra para todos y se puede crear otra de inmediato; los demás jugadores vuelven al inicio con el aviso «El anfitrión cerró la sala». No se pierde nada: queda una copia de seguridad «cerrada» que quien administra el juego puede restaurar.
+- **R-3.4 Acciones.** Cada jugador dispone de P-14 acciones por ronda (5) y puede repetirlas. Comerciar, chatear y votar no gastan acciones (R-3.5).
 
 | Acción | Efecto | Costo |
 | --- | --- | --- |
 | Captar agua | +P-15 agua | Ninguno |
 | Cultivar | +P-15 alimentos | Ninguno |
 | Construir refugio | +2 refugios | P-16 |
-| Investigar | +1 tecnología | P-17 |
+| Investigar | +1 tecnología | P-17, pagado con cualquier mezcla de agua y alimentos: el jugador elige cuánta agua paga y el resto sale de sus alimentos |
 | Acto público | +1 confianza (máximo 1 por ronda) | Ninguno |
-| Inteligencia | Ver el próximo evento de un país y su nivel de reservas | Ninguno |
+| Inteligencia | Ver el próximo evento del país elegido en «País objetivo» y su nivel de reservas | Ninguno |
 
 - **R-3.5 Acciones libres.** Enviar o aceptar ofertas, chatear, votar y usar una habilidad de rol no gastan acción, salvo Operación de recuperación, Publicar y Reubicación, que gastan una.
 - **R-3.6 Jugadas de riesgo.** Producción forzada: una acción de producir rinde +6 en lugar de +P-15, cuesta −2 confianza y suma +2 al índice de crisis. Racionamiento de emergencia: el consumo del cierre baja 1 de agua y 1 de alimentos, cuesta −1 confianza y se usa una vez por ronda.
@@ -150,7 +151,7 @@ Esta tabla es la única fuente de los números del juego: cambiar una celda camb
 | P-11 | Refugios iniciales | 5 | 3 a 8 | R-3.1 |
 | P-12 | Confianza inicial | 6 | 4 a 8 | R-3.1 |
 | P-13 | Tecnología inicial | 0 | 0 a 1 | R-3.1 |
-| P-14 | Acciones por ronda | 3 (máximo 4 con energía) | 2 a 4 | R-3.4 |
+| P-14 | Acciones por ronda | 5 (máximo 6 con energía) | 3 a 6 | R-3.4 |
 | P-15 | Producción por acción | +4 | 3 a 6 | R-3.4 |
 | P-16 | Costo de construir refugio | 2 alimentos por +2 refugios | 1 a 3 alimentos | R-3.4 |
 | P-17 | Costo de investigar | 3 + nivel actual | Base de 2 a 4 | R-3.4 |
@@ -263,7 +264,7 @@ Estas 20 pruebas permiten revisar lo que ya construyeron sin leer código: se ej
 | A-03 | Se asignan roles | Se usan los 10 roles; con más de 10 jugadores los roles se repiten de forma equilibrada | Pendiente |
 | A-04 | Arranca la sesión | Cada país empieza con los valores de P-08 a P-13, ajustados por su rol | Pendiente |
 | A-05 | Se cambia P-15 de 4 a 5 | Captar agua rinde +5 sin modificar código | Pendiente |
-| A-06 | Un jugador usa 2 acciones y trata de usar una tercera | La tercera se rechaza con un mensaje claro | Pendiente |
+| A-06 | Un jugador usa 5 acciones y trata de usar una sexta | La sexta se rechaza con un mensaje claro; comerciar y chatear no gastan acciones | Automatizada |
 | A-07 | Cierre con población 10, y luego con población 11 | Descuenta 2 agua y 2 alimentos con 10, y 3 y 3 con 11 | Pendiente |
 | A-08 | Un país cierra con 0 agua y consumo de 2 | Pierde 2 población y 1 confianza | Pendiente |
 | A-09 | Se abre la ronda 2 | Cada país recibe un evento propio, y la ronda 1 no tuvo evento | Pendiente |
@@ -304,6 +305,7 @@ Cualquier cambio al juego sigue el mismo camino para que lo construido y lo escr
 
 | Versión | Fecha | Cambio |
 | --- | --- | --- |
+| 1.4 | 4 de diciembre de 2026 | 5 acciones por ronda en lugar de 3 (P-14; 6 con un crédito de energía); las partidas guardadas con 3 reciben las 2 acciones nuevas en cuanto se cargan, también en la ronda en curso. Botón **Borrar sala** del anfitrión (R-3.3c): cierra la sala para todos con una copia de seguridad y permite crear otra. En el panel de acciones, «Objetivo diplomático» pasa a llamarse «País objetivo (para Inteligencia)» y el pago de Investigar se explica: se elige el agua y el resto se paga con alimentos. |
 | 1.3 | 3 de diciembre de 2026 | Sin mínimo de países para comenzar (se puede jugar con 1); partida diaria por defecto: 1 ronda por día hasta la fecha final elegida por el anfitrión (por defecto el 15 de diciembre), cierre de cada ronda a medianoche (hora de Bogotá) y ONU de 18:00 a 23:00 con el cierre visible de 23:00 a 24:00 para la Asamblea; Terminar ronda ya no adelanta la ronda en la partida diaria; el modo en vivo queda para pruebas rápidas. |
 | 1.2 | 1 de diciembre de 2026 | Sesión continua por defecto con Terminar ronda y activador `tick()`; catástrofe semanal global; mercado de la semana; la confianza se puede negociar como aval; bono por nueva ruta comercial; ONU explicada (pregunta, debate, consecuencias) y quórum con votos reales; vista de misión; población con hacinamiento proporcional, bono por excedente y previsión. |
 | 1.1 | 30 de noviembre de 2026 | Un solo mundo y una sola sesión: 16–20 jugadores en el mismo mundo, roles repetidos cuando hay más de 10, puntaje y ranking sobre todos, y una ONU por partida. |

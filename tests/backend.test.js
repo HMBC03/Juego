@@ -29,6 +29,12 @@ function callEngine(fn, args) {
   const out = engine.run(db.room, fn, args);
   if (out.write) {
     const w = out.write;
+    if (w.kind === 'close') {
+      // Borrar sala: el almacén guarda una copia 'cerrada' del estado guardado y deja de haber sala activa.
+      if (db.room) db.snapshots.push({ reason: 'cerrada', round: db.room.state.round, phase: db.room.state.phase });
+      db.room = null;
+      return JSON.parse(JSON.stringify(out.result === undefined ? null : out.result));
+    }
     if (w.kind === 'save' && (!db.room || db.room.version !== w.version - 1)) throw new Error('conflicto de versión en el arnés');
     const presence = w.kind === 'save' && db.room ? db.room.presence : {};
     db.room = { code: w.code, state: JSON.parse(JSON.stringify(w.state)), version: w.version, presence, nextDeadlineAt: w.nextDeadlineAt };
@@ -139,25 +145,35 @@ assert(reconnected.playerId === A.id && reconnected.state.players.length === 4, 
 throws(() => act(B, 'start'), 'Solo el anfitrión', 'non-host cannot start the match');
 state = act(A, 'start');
 assert(state.phase === 'action' && state.round === 1, 'host starts round one (no minimum number of countries)');
-assert(state.own.actionsRemaining === 3 && state.own.actions === 0, 'round starts with three available actions');
+assert(state.own.actionsRemaining === 5 && state.own.actions === 0 && state.own.maxActions === 5, 'round starts with five available actions');
 assert(state.own.forecasts.some(f => f.round === 2), 'each country receives an individual forecast');
 assert(state.own.currentEvents.length === 0, 'round one has no climate event');
 
 const waterBeforeProduction = state.own.water;
 state = act(A, 'produce', { resource: 'water' });
 assert(state.own.water === waterBeforeProduction + 3, 'Medic produces base four minus one water');
-assert(state.own.actionsRemaining === 2 && state.own.actions === 1, 'production consumes one action');
+assert(state.own.actionsRemaining === 4 && state.own.actions === 1, 'production consumes one action');
 state = act(A, 'build');
 assert(state.own.shelter === 8 && state.own.food === 8 && state.own.capacity === 16, 'construction spends food and adds two shelters');
-assert(state.own.actionsRemaining === 1, 'second action leaves one action');
+assert(state.own.actionsRemaining === 3, 'second action leaves three actions');
 state = act(A, 'produce', { resource: 'food' });
-assert(state.own.actionsRemaining === 0, 'third action exhausts the action bank');
-throws(() => act(A, 'produce', { resource: 'food' }), 'no te quedan', 'server rejects actions beyond the round bank');
+assert(state.own.actionsRemaining === 2, 'third action leaves two actions');
+const tradesBeforeBank = view(A).own;
+state = act(A, 'chat', { channel: 'public', text: 'Negociar no gasta acciones' });
+state = act(A, 'offerCreate', { toId: B.id, type: 'gift', give: { water: 1 }, note: 'Regalo de prueba' });
+assert(state.own.actionsRemaining === 2 && state.own.actions === tradesBeforeBank.actions, 'chatting and creating offers do not spend actions');
+state = act(B, 'offerRespond', { offerId: state.offers[0].id, response: 'reject' });
+assert(view(B).own.actionsRemaining === 5, 'answering an offer does not spend actions');
+state = act(A, 'intelligence', { targetId: B.id });
+assert(state.own.actionsRemaining === 1, 'fourth action leaves one action');
+state = act(A, 'intelligence', { targetId: C.id });
+assert(state.own.actionsRemaining === 0 && state.own.actions === 5, 'the fifth action exhausts the action bank');
+throws(() => act(A, 'produce', { resource: 'food' }), 'no te quedan', 'server rejects a sixth action in the round');
 
 state = advanceToRound(2);
 assert(state.round === 2 && state.phase === 'action', 'ready votes close the summary and open round two');
 assert(state.own.currentEvents.length === 1, 'round two applies the forecast individual event');
-assert(state.own.actionsRemaining === 3, 'new round restores three actions');
+assert(state.own.actionsRemaining === 5 && state.own.maxActions === 5, 'new round restores five actions');
 
 const tradeBeforeA = view(A).own;
 const tradeBeforeB = view(B).own;
@@ -810,6 +826,53 @@ delete legacyStore.replaceRoom;
 const legacyApi = createApi({ store: legacyStore, engineDeps, secrets, sleep: async () => {} });
 const viaLegacy = await legacyApi.handle({ fn: 'importState', args: [JSON.stringify(appsScriptState)], auth: ADMIN });
 assert(viaLegacy.ok && (await memStore.loadActive()).code === '135790' && memStore.stats.replaces === replacesBeforeRestore + 1 && memStore.data.games[made.code].active === false, 'a store without replaceRoom falls back to closeActive + createRoom');
+
+// Borrar sala desde el juego (botón del anfitrión): misma operación que closeRoom de administración.
+const closeStore = createMemoryStore({ now: () => apiClock });
+const closeApi = createApi({ store: closeStore, engineDeps, secrets, sleep: async () => {} });
+const closeOk = async (fn, args, auth) => {
+  const out = await closeApi.handle({ fn, args, auth });
+  if (!out.ok) throw new Error(fn + ': ' + out.error);
+  return out.result;
+};
+const hostRoom = await closeOk('createRoom', ['Hugo', 'medico', '9101', { mode: 'live', totalRounds: 3, roundMinutes: 10 }]);
+const HOST = { id: hostRoom.playerId, pin: '9101' };
+const GUEST = { id: (await closeOk('joinRoom', [hostRoom.code, 'Gala', 'agricultor', '9102'])).playerId, pin: '9102' };
+await closeOk('gameAction', [HOST.id, HOST.pin, 'start', {}]);
+let hostView = await closeOk('getGameState', [hostRoom.code, HOST.id, HOST.pin]);
+assert(hostView.own.maxActions === 5 && hostView.own.actionsRemaining === 5, 'API players start the round with five actions');
+await rejects(closeApi.handle({ fn: 'gameAction', args: [GUEST.id, GUEST.pin, 'closeRoom', {}] }), 'Solo el anfitrión puede borrar la sala', 'a non-host cannot close the room');
+await rejects(closeApi.handle({ fn: 'gameAction', args: [HOST.id, '0000', 'closeRoom', {}] }), 'Sesión inválida', 'closeRoom needs the host PIN');
+assert((await closeStore.loadActive()).code === hostRoom.code && closeStore.snapshots.every(x => x.reason !== 'cerrada'), 'rejected closeRoom calls leave the room active');
+const versionBeforeClose = (await closeStore.loadActive()).version;
+const commitsBeforeClose = closeStore.stats.commits;
+const hostClosed = await closeOk('gameAction', [HOST.id, HOST.pin, 'closeRoom', {}]);
+assert(hostClosed.closed === true && hostClosed.code === hostRoom.code && hostClosed.message.includes('copia de seguridad'), 'the host closes the room in the middle of a round');
+assert(!(await closeOk('getRoomInfo', [])).active && closeStore.data.games[hostRoom.code] && closeStore.data.games[hostRoom.code].active === false, 'the closed room is inactive and its row is kept');
+const closedSnap = closeStore.snapshots[closeStore.snapshots.length - 1];
+assert(closedSnap.reason === 'cerrada' && closedSnap.code === hostRoom.code && closedSnap.version === versionBeforeClose && closeStore.stats.commits === commitsBeforeClose, 'closing keeps a cerrada snapshot of the latest stored state without another commit');
+await rejects(closeApi.handle({ fn: 'getGameState', args: [hostRoom.code, GUEST.id, GUEST.pin, 3] }), 'ya no está activa', 'other players polling the closed room get a clear message');
+await rejects(closeApi.handle({ fn: 'gameAction', args: [GUEST.id, GUEST.pin, 'ready', {}] }), 'No hay una sala activa', 'actions after the close are refused');
+const nextRoom = await closeOk('createRoom', ['Hugo', 'gobierno', '9101', { mode: 'live', totalRounds: 3, roundMinutes: 10 }]);
+assert(nextRoom.code && nextRoom.code !== hostRoom.code && (await closeStore.loadActive()).code === nextRoom.code, 'a new room can be created right after the host closes the old one');
+await rejects(closeApi.handle({ fn: 'getGameState', args: [hostRoom.code, GUEST.id, GUEST.pin] }), 'ya no está activa', 'a session of the old room is told it is no longer active when another room exists');
+await closeOk('restoreBackup', [closedSnap.id], ADMIN);
+hostView = await closeOk('getGameState', [hostRoom.code, HOST.id, HOST.pin]);
+assert(hostView.code === hostRoom.code && hostView.phase === 'action' && hostView.paused && closeStore.data.games[nextRoom.code].active === false, 'the cerrada snapshot can be restored with restoreBackup');
+await closeOk('gameAction', [HOST.id, HOST.pin, 'closeRoom', {}]);
+assert(!(await closeStore.loadActive()), 'the host can also close a paused room');
+
+// Estado guardado con 3 acciones por ronda (antes de v1.4): al cargarlo cada país recibe las 2 acciones nuevas.
+const oldActionsState = JSON.parse(JSON.stringify(closedSnap.state));
+delete oldActionsState.actionsPerRound;
+oldActionsState.code = '246810';
+oldActionsState.players.forEach(p => { p.maxActions = 3; p.actions = 1; });
+oldActionsState.players[0].maxActions = 4;
+await closeOk('importState', [JSON.stringify(oldActionsState)], ADMIN);
+const upgradedHost = await closeOk('getGameState', ['246810', HOST.id, HOST.pin]);
+const upgradedGuest = await closeOk('getGameState', ['246810', GUEST.id, GUEST.pin]);
+assert(upgradedHost.own.maxActions === 6 && upgradedGuest.own.maxActions === 5 && upgradedGuest.own.actionsRemaining === 4, 'a state saved with 3 actions per round gets 5 per round (energy credits kept) as soon as it loads');
+assert((await closeStore.loadActive()).state.actionsPerRound === 5, 'the upgraded state records actionsPerRound so the bonus is applied only once');
 
 // Copias: como máximo 500 por sala.
 const pruneStore = createMemoryStore({ now: () => apiClock });

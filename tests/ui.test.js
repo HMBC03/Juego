@@ -17,13 +17,14 @@ const players = [
 let currentState;
 let lastChat;
 let lastOffer;
+const closedRooms = [];
 const fetchCalls = [];
 
 function ownState() {
   return {
     id: 'p1', name: 'Leonardo', roleId: 'medico', roleName: roleNames.medico,
     population: 10, water: 10, food: 10, shelter: 6, trust: 6, tech: 0,
-    actions: 3, maxActions: 3, ready: false, collapsed: false, abandoned: false,
+    actions: 5, maxActions: 5, ready: false, collapsed: false, abandoned: false,
     objective: 'Población ≥ 15, confianza ≥ 7 y agua ≥ 15.',
     resource: 'Pierdes la mitad de población por hambre y epidemias.',
     secret: 'Tu refugio principal es vulnerable a la primera Inundación.',
@@ -85,12 +86,20 @@ const server = {
     return Object.keys(roleNames).map((id, index) => ({ id, name: roleNames[id], available: index !== 1 }));
   },
   getGameState(code, playerId, pin, knownVersion) {
+    if (!currentState) throw new Error('Esta sala ya no está activa: el anfitrión la cerró o se creó otra sala.');
     if (code !== roomCode || playerId !== 'p1' || pin !== '1234') throw new Error('Sesión inválida');
     if (knownVersion != null && knownVersion === currentState.version) return { unchanged: true, version: currentState.version };
     return currentState;
   },
   gameAction(playerId, pin, type, data) {
     if (playerId !== 'p1' || pin !== '1234') throw new Error('Sesión inválida');
+    if (!currentState) throw new Error('No hay una sala activa.');
+    if (type === 'closeRoom') {
+      if (!currentState.isHost) throw new Error('Solo el anfitrión puede borrar la sala.');
+      closedRooms.push(currentState.code);
+      currentState = null;
+      return { closed: true, code: roomCode, message: 'Sala ' + roomCode + ' borrada. Quedó una copia de seguridad y ya se puede crear una sala nueva.' };
+    }
     currentState.version++;
     const own = currentState.own;
     if (type === 'start') {
@@ -219,6 +228,7 @@ function assert(condition, message) {
   assert($('lobbyPlayers').children.length === 3, 'lobby lists the three countries');
   assert($('lobbySecret').textContent.includes('Inundación'), 'own secret is visible only in own lobby');
   assert(!$('hostConfig').hidden, 'host configuration is available');
+  assert($('closeRoomLobby') && $('hostConfig').contains($('closeRoomLobby')) && $('closeRoomLobby').textContent.includes('Borrar sala'), 'the host lobby config offers Borrar sala');
   assert(!$('startGame').disabled, 'host can start without a minimum number of countries');
   assert(ctx.errors.length === 0, 'no lobby rendering errors: ' + ctx.errors.join(' | '));
 
@@ -266,11 +276,11 @@ function assert(condition, message) {
 
   await w.Game2080.run('produce', { resource: 'water' });
   assert($('waterValue').textContent === '13', 'production updates real private resources');
-  assert($('actionsLeft').textContent.startsWith('2 / 3'), 'production consumes one action');
+  assert($('actionsLeft').textContent.startsWith('4 / 5'), 'production consumes one of the five actions');
   await w.Game2080.run('build');
   assert($('shelterValue').textContent === '8', 'construction adds two shelters');
   assert($('capacityValue').textContent === '16', 'construction updates population capacity');
-  assert($('actionsLeft').textContent.startsWith('1 / 3'), 'two actions leave one action');
+  assert($('actionsLeft').textContent.startsWith('3 / 5'), 'two actions leave three actions');
 
   w.Game2080.setView('resources', false);
   assert(!$('view-resources').hidden && $('detailWater').textContent === '13', 'resource center shows real private reserves');
@@ -557,6 +567,8 @@ function assert(condition, message) {
   assert(sofiaRow() && sofiaRow().querySelector('.dot.offline'), 'a player who leaves Presence falls back to the server flag');
   const totalFetches = stateFetches().length;
   assert(totalFetches === fetchesBefore + 2, 'in Supabase mode full fetches happen only after a version change or a return to the tab');
+  sbChannel.emit('postgres_changes', { eventType: 'UPDATE', new: { code: roomCode, version: w.Game2080.state.version, active: false } });
+  assert(w.Game2080.syncInfo().scheduled, 'a room_status row marked inactive (room closed) schedules a fetch even with the same version');
   $('logoutButton').click();
   await sleep(80);
   assert(sbClient.removed.indexOf(sbChannel) >= 0 && sbChannel.unsubscribed, 'logging out leaves the Realtime channel');
@@ -577,6 +589,75 @@ function assert(condition, message) {
   $('joinForm').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
   await sleep(80);
   assert(d.body.textContent.includes('Código incorrecto'), 'a backend {ok:false,error} is shown to the player');
+  ctx.dom.window.close();
+
+  // Campos de Investigar e Inteligencia con etiquetas claras; botón Borrar sala solo para el anfitrión.
+  currentState = baseState('action');
+  ctx = makeDom(session);
+  w = ctx.dom.window; d = w.document; $ = id => d.getElementById(id);
+  await sleep(100);
+  if (!$('missionDialog').hidden) $('missionDialog').querySelector('[data-close-dialog]').click();
+  assert(!$('game').hidden && $('actionsLeft').textContent.startsWith('5 / 5'), 'a new round shows 5 / 5 actions');
+  const bodyText = d.body.textContent;
+  assert(!bodyText.includes('Objetivo diplomático') && !bodyText.includes('agua a pagar') && !bodyText.includes('Alimentos a pagar'), 'the old unexplained target and research payment labels are gone');
+  assert($('actionTargetLabel').textContent === 'País objetivo (para Inteligencia y tu habilidad)' && $('actionTargetLabel').htmlFor === 'actionTarget' && $('actionTargetHint').textContent.includes('Inteligencia gasta 1 acción'), 'the target select is labelled for Inteligencia and the role ability, with a hint');
+  assert($('researchHint').textContent === 'Investigar cuesta 3 recursos. Elige cuánta agua pagas; el resto se paga con alimentos.' && $('researchWater').value === '3' && $('researchFood').textContent === '0', 'the research payment explains the cost and shows the food share');
+  $('researchWater').value = '1';
+  $('researchWater').dispatchEvent(new w.Event('input', { bubbles: true }));
+  assert($('researchFood').textContent === '2', 'paying 1 water leaves 2 food for research');
+  fetchCalls.length = 0;
+  d.querySelector('[data-action="research"]').click();
+  await sleep(40);
+  const researchCall = fetchCalls.find(c => c.fn === 'gameAction' && c.args[2] === 'research');
+  assert(researchCall && researchCall.args[3].water === 1 && researchCall.args[3].food === 2, 'Investigar sends the chosen water and the rest in food');
+  const nonHostCall = w.Game2080.state;
+  nonHostCall.own.roleId = 'agricultor';
+  w.Game2080.state = nonHostCall;
+  assert($('actionTargetLabel').textContent === 'País objetivo (para Inteligencia)', 'roles whose ability has no target see the Inteligencia-only label');
+  assert(!$('closeRoomGame').hidden && $('closeRoomGame').textContent.includes('Borrar sala'), 'the host sees Borrar sala in the round bar');
+  nonHostCall.isHost = false;
+  w.Game2080.state = nonHostCall;
+  assert($('closeRoomGame').hidden, 'non-hosts do not see Borrar sala');
+  nonHostCall.isHost = true; nonHostCall.own.roleId = 'medico';
+  w.Game2080.state = nonHostCall;
+
+  // Otro jugador: su sala se cerró; el sondeo lo devuelve al inicio con un aviso y deja de sondear.
+  const savedState = currentState;
+  currentState = null;
+  await w.Game2080.poll();
+  await sleep(40);
+  assert(!$('home').hidden && $('status').textContent.includes('El anfitrión cerró la sala') && !w.localStorage.getItem('d2080.session.v2'), 'a player whose room was closed returns home with a clear message');
+  assert(!w.Game2080.syncInfo().polling && !w.Game2080.state && !$('createTab').disabled, 'after the room closes the client stops polling and Crear sala is enabled');
+  ctx.dom.window.close();
+
+  // Anfitrión: Borrar sala pide confirmación, cierra la sala y vuelve al inicio con Crear sala.
+  currentState = savedState;
+  ctx = makeDom(session);
+  w = ctx.dom.window; d = w.document; $ = id => d.getElementById(id);
+  await sleep(100);
+  if (!$('missionDialog').hidden) $('missionDialog').querySelector('[data-close-dialog]').click();
+  $('closeRoomGame').click();
+  assert(!$('confirmDialog').hidden && $('confirmTitle').textContent === 'Borrar sala' && $('confirmText').textContent === 'Se cerrará la sala para todos y podrás crear otra. Queda una copia de seguridad.', 'Borrar sala opens a Spanish confirmation dialog');
+  assert(closedRooms.length === 0, 'nothing is closed before confirming');
+  $('confirmAction').click();
+  await sleep(100);
+  assert(closedRooms.length === 1 && currentState === null, 'confirming sends gameAction closeRoom');
+  assert(!$('home').hidden && !$('createForm').hidden && !$('createTab').disabled && !w.localStorage.getItem('d2080.session.v2'), 'after closing, the host is back home with Crear sala enabled');
+  assert($('status').textContent.includes('borrada') && $('roomBannerText').textContent.includes('No hay ninguna sala activa'), 'the home screen confirms the room was deleted and no room is active');
+  assert(ctx.errors.length === 0, 'no errors while closing the room: ' + ctx.errors.join(' | '));
+  ctx.dom.window.close();
+
+  // Resultado final: el anfitrión puede borrar la sala para crear otra.
+  currentState = baseState('finished');
+  ctx = makeDom(session);
+  w = ctx.dom.window; d = w.document; $ = id => d.getElementById(id);
+  await sleep(100);
+  assert(!$('closeRoomFinal').hidden && $('closeRoomFinal').textContent.includes('Borrar sala'), 'the final screen offers Borrar sala to the host');
+  const finalGuest = w.Game2080.state;
+  finalGuest.isHost = false;
+  w.Game2080.state = finalGuest;
+  assert($('closeRoomFinal').hidden, 'the final Borrar sala button is hidden for non-hosts');
+  assert(ctx.errors.length === 0, 'no errors on the final screen: ' + ctx.errors.join(' | '));
   ctx.dom.window.close();
 
   console.log(fails === 0 ? 'UI TESTS PASSED' : 'UI TESTS FAILED: ' + fails);

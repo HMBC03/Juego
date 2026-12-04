@@ -22,7 +22,8 @@
  *       Copias de seguridad de la sala (o de todas si code es null), de la más nueva a la más antigua, sin estado.
  *   getSnapshot(id) -> {id, code, version, round, phase, reason, createdAt, state} | null
  *   closeActive(code) -> boolean
- *       Guarda una copia 'cerrada' y marca la sala como inactiva. Nunca borra filas.
+ *       Guarda una copia 'cerrada' y marca la sala como inactiva. Nunca borra filas. La usan la función de
+ *       administración closeRoom y la acción del anfitrión gameAction 'closeRoom' (botón Borrar sala).
  *   replaceRoom(oldCode, code, state, {nextDeadlineAt, snapshotReason}?) -> boolean   (opcional)
  *       closeActive(oldCode) + createRoom(code, ...) de forma atómica (restaurar o importar otra sala).
  *       Devuelve false sin cambiar nada si oldCode ya no es la sala activa. Si el almacén no lo tiene,
@@ -98,6 +99,14 @@ export function createApi(options) {
     if (write.kind === 'save') {
       if (!room) return false;
       return store.commit({ code: room.code, expectedVersion: room.version, version: write.version, state: write.state, nextDeadlineAt: write.nextDeadlineAt, snapshotReason: write.snapshotReason });
+    }
+    if (write.kind === 'close') {
+      // Borrar sala (anfitrión): misma operación que la función de administración closeRoom. La copia 'cerrada'
+      // se toma del estado guardado más reciente, así que no hace falta comprobar la versión. Si la sala ya
+      // estaba cerrada, el resultado es el mismo.
+      if (!room) return false;
+      await store.closeActive(room.code);
+      return true;
     }
     if (write.kind === 'replace' && room) {
       // Restaurar o importar otra sala: la activa se cierra con copia y se activa la nueva en una sola operación.

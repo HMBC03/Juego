@@ -11,7 +11,8 @@ Juego web multijugador de supervivencia climática y negociación. Cada jugador 
 - Terminar ronda solo avisa a los demás que ya terminaste por hoy; no adelanta la ronda en la partida diaria.
 - En los días de ONU se vota de 18:00 a 23:00 y de 23:00 a 24:00 se ve el cierre (y la Asamblea si aplica). El resumen de cada cierre aparece una vez por navegador.
 - Panel de país con reservas privadas, población/capacidad, confianza, tecnología y pronóstico individual.
-- Producción, construcción, investigación, actos públicos, inteligencia y jugadas de riesgo.
+- 5 acciones por ronda: producción, construcción, investigación, actos públicos e inteligencia, además de las jugadas de riesgo. Comerciar, chatear y votar no gastan acciones. Al investigar eliges cuánta agua pagas y el resto se paga con alimentos; Inteligencia usa el país elegido en **País objetivo**.
+- Botón **Borrar sala** para el anfitrión (en el lobby, en la barra de la ronda y en el resultado final): cierra la sala para todos tras confirmar, deja una copia de seguridad y permite crear otra. Los demás jugadores vuelven al inicio con el aviso «El anfitrión cerró la sala».
 - Eventos climáticos individuales, catástrofe global semanal con titular y base real, índice de crisis y cierre automático de rondas.
 - Trueques libres inmediatos, diferidos, regalos y pactos con garantías de confianza; la confianza también se negocia como aval y cada semana hay un recurso en alta demanda que premia a quien lo entrega.
 - Chat público, privado y de grupo.
@@ -160,7 +161,7 @@ Ya está instalado en el proyecto `theiqspavkqozlmuftxc` ([https://theiqspavkqoz
 
 4. **Opcional: limitar el origen.** Cuando sepas la dirección de Pages, en Supabase **Edge Functions > Secrets** crea `GAME_ALLOWED_ORIGIN` con `https://<usuario>.github.io` para que solo tu página pueda llamar a la función desde un navegador.
 
-5. **Probar.** Abre la página publicada, crea una sala de prueba, entra con otro navegador, haz una acción y comprueba que el otro la ve en pocos segundos. Si no vas a jugarla, ciérrala con `npm.cmd run admin -- close` (queda una copia).
+5. **Probar.** Abre la página publicada, crea una sala de prueba, entra con otro navegador, haz una acción y comprueba que el otro la ve en pocos segundos. Si no vas a jugarla, bórrala con el botón **Borrar sala** (como anfitrión) o con `npm.cmd run admin -- close` (en ambos casos queda una copia).
 
 ### Guía de recuperación con la CLI
 
@@ -213,7 +214,7 @@ Los datos están protegidos de varias formas:
 - **Administración** con `npm.cmd run admin -- <comando>`:
   - `list` muestra las copias guardadas en Supabase.
   - `restore [id]` restaura la copia indicada (o la más reciente).
-  - `close` cierra la sala activa (queda una copia) para poder crear otra.
+  - `close` cierra la sala activa (queda una copia) para poder crear otra. El anfitrión puede hacer lo mismo desde el juego con **Borrar sala**.
   - `import <archivo>` carga un estado JSON (un respaldo, una copia o el archivo de Apps Script).
 - **Copia completa de la base de datos** (opcional): con la cadena de conexión de **Project Settings > Database > Connection string**, `pg_dump "<cadena de conexión>" -n public -f respaldo.sql`.
 

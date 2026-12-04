@@ -7,7 +7,8 @@
  * Unidad de trabajo: run(room, fn, args) recibe la sala activa cargada ({code, state, version, presence}
  * o null), ejecuta UNA operación de forma síncrona sobre una copia en memoria y devuelve
  * {result, write, touched}. write es null si no hay que guardar nada; si no, indica qué persistir:
- * {kind:'create'|'save'|'replace', code, state, version (anterior + 1), snapshotReason, nextDeadlineAt}.
+ * {kind:'create'|'save'|'replace'|'close', code, state, version (anterior + 1), snapshotReason, nextDeadlineAt}.
+ * 'close' (Borrar sala del anfitrión) pide cerrar la sala activa con store.closeActive; su state no se guarda.
  * touched son los jugadores vistos (presencia), que se guardan aparte sin subir la versión.
  */
 export function createEngine(deps) {
@@ -33,6 +34,11 @@ const TERM_KEYS = TRADE_KEYS.concat(['trust']);
 const TRUST_TRADE_MAX = 2;
 const RES_NAME = {water:'agua', food:'alimentos', shelter:'refugios', energy:'créditos de energía', seeds:'semillas', trust:'confianza'};
 const BASE_COUNTRY = {population:10, water:10, food:10, shelter:6, trust:6, tech:0};
+// Acciones de cada país por ronda (v1.4: 5; antes 3). Comerciar, votar y la mayoría de habilidades no gastan acciones.
+const BASE_ACTIONS = 5;
+const LEGACY_BASE_ACTIONS = 3;
+// getGameState con el código de una sala que ya no está activa (el anfitrión la borró o se creó otra).
+const ROOM_CLOSED_MESSAGE = 'Esta sala ya no está activa: el anfitrión la cerró o se creó otra sala.';
 
 const ROLES = [
   {
@@ -70,7 +76,7 @@ const ROLES = [
   {
     id:'empresario', name:'Empresario energético', icon:'⚡',
     objective:'Alcanza 90 de valor de reservas, tecnología 3 y vende 5 créditos de energía.',
-    resource:'Generas un crédito de energía por ronda; un crédito concede una tercera acción.',
+    resource:'Generas un crédito de energía por ronda; un crédito concede una acción extra.',
     secret:'Comienzas con un depósito oculto de 6 agua y 6 alimentos, excluido de tu nivel público.',
     ability:{id:'energy', name:'Contrato energético', description:'Consume un crédito propio para obtener una acción extra esta ronda.', cooldown:0, costsAction:false},
     weakness:'Tormenta e Incendio causan ×1,5; comienzas con 4 de confianza.'
@@ -363,6 +369,12 @@ function normalize_(s) {
     if(p.scarceDeliveries===undefined) p.scarceDeliveries=0;
     if(p.marketBonusRound===undefined) p.marketBonusRound=0;
   });
+  // Estados guardados con 3 acciones por ronda (antes de v1.4): cada país recibe al cargar las 2 acciones
+  // nuevas, también en la ronda en curso (los créditos de energía ya usados se respetan).
+  if(s.actionsPerRound===undefined) {
+    s.players.forEach(function(p){if(Number.isFinite(Number(p.maxActions)))p.maxActions=Number(p.maxActions)+BASE_ACTIONS-LEGACY_BASE_ACTIONS;});
+    s.actionsPerRound=BASE_ACTIONS;
+  }
   return s;
 }
 // Respaldos: la capa de almacenamiento guarda una copia al empezar cada ronda ('r<ronda>') y al terminar ('fin').
@@ -494,7 +506,7 @@ function initialCountry_(id,name,roleId,pin,isHost) {
   const p={
     id:id,name:name,roleId:roleId,pin:String(pin),isHost:!!isHost,
     population:10,water:10,food:10,shelter:6,trust:6,tech:0,
-    actions:0,maxActions:3,ready:false,collapsed:false,abandoned:false,expelled:false,
+    actions:0,maxActions:BASE_ACTIONS,ready:false,collapsed:false,abandoned:false,expelled:false,
     dealsCompleted:0,dealsBroken:0,legacyDeals:0,helps:0,unContributions:0,
     energySold:0,relocations:0,publications:0,
     assets:{energy:0,seeds:0},hiddenReserve:{water:0,food:0},
@@ -545,7 +557,7 @@ function randomAvailableRole_(s) {
 }
 
 function createRoom(name,roleId,pin,config) {
-  if(roomCode_()||readState_()) throw new Error('Ya existe una sala activa'+(roomCode_()?' (código '+roomCode_()+')':'')+'. Entra con ese código, tu nombre y tu PIN. Si nadie la usa, quien administra el juego puede cerrarla con la función de administración closeRoom (se guarda una copia).');
+  if(roomCode_()||readState_()) throw new Error('Ya existe una sala activa'+(roomCode_()?' (código '+roomCode_()+')':'')+'. Entra con ese código, tu nombre y tu PIN. Si nadie la usa, el anfitrión puede borrarla con el botón Borrar sala o quien administra el juego con la función de administración closeRoom (en ambos casos se guarda una copia).');
   if(!validPin_(pin)) throw new Error('El PIN debe tener entre 4 y 8 números.');
   name=cleanName_(name);
   const cfg=normalizeConfig_(config||{},{});
@@ -555,7 +567,7 @@ function createRoom(name,roleId,pin,config) {
     config:cfg,roundEndsAt:0,summaryEndsAt:0,paused:false,pausedAt:0,
     crisis:20,players:[],offers:[],chats:[],logs:[],notifs:[],notifSeq:0,
     pairs:{},globalMods:{},un:{active:false,agenda:[],endsAt:0,results:[]},
-    summary:null,result:null,offerSeq:0,unSeq:0,lastSummary:null,catastrophe:null
+    summary:null,result:null,offerSeq:0,unSeq:0,lastSummary:null,catastrophe:null,actionsPerRound:BASE_ACTIONS
   };
   const chosen=cfg.randomRoles?randomAvailableRole_(s):String(roleId||'');
   if(!role_(chosen)) throw new Error('Selecciona un personaje válido.');
@@ -817,7 +829,8 @@ function publicState_(s,viewerId) {
 // Sondeo: no escribe nada salvo que haya vencido un plazo. Con knownVersion igual a la versión actual
 // y sin nada que avanzar devuelve {unchanged:true,version} para no reenviar el estado completo.
 function getGameState(code,playerId,pin,knownVersion) {
-  assertCode_(code);
+  // La sesión del navegador guarda el código: si esa sala ya no es la activa, el cliente vuelve al inicio.
+  if(!roomCode_()||String(code||'').trim().toUpperCase()!==roomCode_()) throw new Error(ROOM_CLOSED_MESSAGE);
   const s=readState_();if(!s)throw new Error('No hay una sala activa.');
   const me=session_(s,playerId,pin);touch_(me.id);
   if(needsAdvance_(s))advanceSave_(s);
@@ -979,7 +992,7 @@ function startRound_(s,round) {
   s.un={active:false,agenda:[],endsAt:0,results:[],votes:{}};
   s.players.forEach(function(p){
     if(p.expelled)return;
-    p.actions=0;p.maxActions=3;p.ready=false;p.publicActUsed=false;p.forced=false;p.ration=false;
+    p.actions=0;p.maxActions=BASE_ACTIONS;p.ready=false;p.publicActUsed=false;p.forced=false;p.ration=false;
     p.techProductionUsed=false;p.energyUsed=false;p.trustFromDeals=0;p.helpTrustRound=0;p.communityHelpRound=0;
     p.autopilot=false;p.currentEvents=[];
     ensureEvents_(s,p);
@@ -1564,7 +1577,15 @@ function gameAction(playerId,pin,type,data) {
   data=data||{};type=String(type||'');
   const s=readState_();if(!s)throw new Error('No hay una sala activa.');
   {
-    const p=session_(s,playerId,pin);advance_(s);markActivity_(s,p);
+    const p=session_(s,playerId,pin);
+    if(type==='closeRoom') {
+      // Borrar sala: el almacén guarda una copia 'cerrada' y la marca inactiva (nunca borra filas), así que
+      // se puede recuperar con el comando de administración restore. Vale en cualquier fase.
+      if(!p.isHost)throw new Error('Solo el anfitrión puede borrar la sala.');
+      cur.write={kind:'close',code:String(s.code),state:s,version:int_(s.version,0),snapshotReason:'cerrada',nextDeadlineAt:null};
+      return {closed:true,code:String(s.code),message:'Sala '+s.code+' borrada. Quedó una copia de seguridad y ya se puede crear una sala nueva.'};
+    }
+    advance_(s);markActivity_(s,p);
     if(type==='configure') {
       if(!p.isHost||s.phase!=='lobby')throw new Error('Solo el anfitrión puede configurar antes de empezar.');
       s.config=normalizeConfig_(data.config||data,s.config);s.mode=s.config.mode;s.totalRounds=s.config.totalRounds;
