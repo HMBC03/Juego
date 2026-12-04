@@ -1,0 +1,50 @@
+# Publica el juego (Index.html + config.js público) en GitHub Pages.
+# Requisito una sola vez: Settings > Pages > Source: GitHub Actions.
+name: Publicar en GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Preparar _site
+        run: |
+          test -f Index.html || { echo "Falta Index.html"; exit 1; }
+          test -f config.js || { echo "Falta config.js (copia config.example.js y rellénalo)"; exit 1; }
+          mkdir -p _site
+          cp Index.html _site/index.html
+          cp config.js _site/config.js
+          touch _site/.nojekyll
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site/
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publicar
+        id: deployment
+        uses: actions/deploy-pages@v5

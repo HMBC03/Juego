@@ -1,7 +1,8 @@
 /*
  * Servidor local para probar el juego sin desplegar.
  *
- * - Sirve Index.html en http://127.0.0.1:3000 y un config.js vacío (modo local).
+ * - Sirve Index.html en http://127.0.0.1:3000 y un config.js vacío (modo local). El config.js del
+ *   repositorio (valores públicos de Supabase) no se sirve aquí, así que en local nunca se usa Supabase.
  * - Ejecuta el mismo motor y la misma API que la Edge Function de Supabase
  *   (supabase/functions/_shared/engine.js y api.js) sobre un almacén en archivo (.dev-state.json).
  * - POST /api con {fn, args}. Los cierres por tiempo se aplican con un tick local cada 30 s.

@@ -142,7 +142,7 @@ const server = {
   }
 };
 
-function makeDom(preload, storage) {
+function makeDom(preload, storage, setup) {
   const vc = new VirtualConsole();
   const errors = [];
   vc.on('jsdomError', e => errors.push(e.message));
@@ -155,12 +155,19 @@ function makeDom(preload, storage) {
       window.matchMedia = function () { return { matches: false, addListener() {}, removeListener() {} }; };
       if (preload) window.localStorage.setItem('d2080.session.v2', JSON.stringify(preload));
       Object.keys(storage || {}).forEach(k => window.localStorage.setItem(k, storage[k]));
+      if (setup) setup(window);
       // Transporte fetch: POST /api {fn,args} -> {ok,result} | {ok:false,error}, servido por el backend falso.
+      // Con GAME_CONFIG (modo Supabase) la ruta es GAME_CONFIG.apiUrl; window.restFetch atiende /rest/v1.
       window.fetch = function (url, init) {
+        const apiPath = (window.GAME_CONFIG && window.GAME_CONFIG.apiUrl) || '/api';
+        if (String(url).includes('/rest/v1/') && window.restFetch) {
+          fetchCalls.push({ url: String(url), method: (init && init.method) || 'GET', headers: (init && init.headers) || {} });
+          return Promise.resolve(window.restFetch(String(url), init));
+        }
         const body = JSON.parse((init && init.body) || '{}');
-        fetchCalls.push({ url: String(url), method: init && init.method, fn: body.fn, args: body.args });
+        fetchCalls.push({ url: String(url), method: init && init.method, headers: (init && init.headers) || {}, fn: body.fn, args: body.args });
         return Promise.resolve().then(() => {
-          if (String(url) !== '/api' || !init || init.method !== 'POST') throw new Error('Ruta inesperada ' + url);
+          if (String(url) !== apiPath || !init || init.method !== 'POST') throw new Error('Ruta inesperada ' + url);
           const handler = Object.prototype.hasOwnProperty.call(server, body.fn) ? server[body.fn] : null;
           if (!handler) return { ok: false, error: 'Función no permitida: ' + body.fn };
           return { ok: true, result: JSON.parse(JSON.stringify(handler.apply(null, body.args || []))) };
@@ -467,6 +474,100 @@ function assert(condition, message) {
   assert(w.Game2080.state.round === 7 && w.Game2080.state.version === currentState.version, 'a newer version replaces the state');
   ctx.dom.window.close();
   currentState.round = 6;
+
+  // Modo Supabase: GAME_CONFIG con valores falsos y un window.supabase simulado (canal Realtime falso).
+  const SB = { apiUrl: 'https://demo.supabase.test/functions/v1/game', supabaseUrl: 'https://demo.supabase.test', supabaseKey: 'sb_publishable_prueba' };
+  const realtime = { clients: [], channels: [], presence: {} };
+  let tabHidden = false;
+  function fakeSupabase(window) {
+    window.GAME_CONFIG = Object.assign({}, SB);
+    Object.defineProperty(window.document, 'hidden', { configurable: true, get: () => tabHidden });
+    window.restFetch = () => ({ ok: true, status: 200, json: () => Promise.resolve([{ version: currentState.version }]) });
+    window.supabase = {
+      createClient(url, key, options) {
+        const client = {
+          url, key, options, removed: [],
+          channel(name, opts) {
+            const ch = {
+              name, opts, handlers: [], tracked: [], unsubscribed: false,
+              on(type, filter, cb) { ch.handlers.push({ type, filter, cb }); return ch; },
+              subscribe(cb) { setTimeout(() => cb('SUBSCRIBED'), 0); return ch; },
+              track(payload) { ch.tracked.push(payload); return Promise.resolve('ok'); },
+              presenceState() { return realtime.presence; },
+              unsubscribe() { ch.unsubscribed = true; return Promise.resolve('ok'); },
+              emit(type, payload) { ch.handlers.filter(h => h.type === type).forEach(h => h.cb(payload)); }
+            };
+            realtime.channels.push(ch);
+            return ch;
+          },
+          removeChannel(ch) { client.removed.push(ch); return ch.unsubscribe(); }
+        };
+        realtime.clients.push(client);
+        return client;
+      }
+    };
+  }
+  currentState = baseState('lobby');
+  fetchCalls.length = 0;
+  ctx = makeDom(session, null, fakeSupabase);
+  w = ctx.dom.window; d = w.document; $ = id => d.getElementById(id);
+  await sleep(150);
+  const sbClient = realtime.clients[0], sbChannel = realtime.channels[0];
+  assert(realtime.clients.length === 1 && sbClient.url === SB.supabaseUrl && sbClient.key === SB.supabaseKey, 'Supabase mode creates one Realtime client with the configured URL and publishable key');
+  const pgHandler = sbChannel && sbChannel.handlers.find(h => h.type === 'postgres_changes');
+  assert(sbChannel && sbChannel.name === 'room-' + roomCode && pgHandler && pgHandler.filter.event === '*' && pgHandler.filter.schema === 'public' && pgHandler.filter.table === 'room_status' && pgHandler.filter.filter === 'code=eq.' + roomCode, 'the client subscribes to room_status changes with filter code=eq.<code>');
+  assert(sbChannel && sbChannel.tracked.length === 1 && sbChannel.tracked[0].playerId === 'p1', 'Realtime Presence tracks the own player id');
+  const sbApiCalls = fetchCalls.filter(c => c.fn);
+  assert(sbApiCalls.length > 0 && sbApiCalls.every(c => c.url === SB.apiUrl && c.method === 'POST' && c.headers.apikey === SB.supabaseKey && c.headers['Content-Type'] === 'application/json'), 'Supabase mode posts {fn,args} to GAME_CONFIG.apiUrl with the apikey header');
+  assert(w.Game2080.syncInfo().supabase && !w.Game2080.syncInfo().polling, 'Supabase mode does not start the 3 s state poll');
+  assert(!$('lobby').hidden && ctx.errors.length === 0, 'the lobby renders in Supabase mode without errors: ' + ctx.errors.join(' | '));
+  const stateFetches = () => fetchCalls.filter(c => c.fn === 'getGameState');
+  const fetchesBefore = stateFetches().length;
+  const knownVersion = w.Game2080.state.version;
+  sbChannel.emit('postgres_changes', { eventType: 'UPDATE', new: { code: roomCode, version: knownVersion } });
+  sbChannel.emit('postgres_changes', { eventType: 'UPDATE', new: { code: roomCode, version: knownVersion - 1 } });
+  assert(!w.Game2080.syncInfo().scheduled, 'a room_status change with an equal or lower version schedules no fetch');
+  currentState.version = knownVersion + 1;
+  currentState.players[1].ready = false;
+  for (let i = 0; i < 3; i++) sbChannel.emit('postgres_changes', { eventType: 'UPDATE', new: { code: roomCode, version: knownVersion + 1 } });
+  assert(w.Game2080.syncInfo().scheduled, 'a newer room_status version schedules a fetch');
+  await sleep(150);
+  assert(stateFetches().length === fetchesBefore, 'the fetch waits for the 3 s throttle after the previous one');
+  await sleep(3200);
+  const burstFetches = stateFetches().slice(fetchesBefore);
+  assert(burstFetches.length === 1 && burstFetches[0].args[3] === knownVersion, 'a burst of newer versions triggers exactly one getGameState with knownVersion');
+  assert(w.Game2080.state.version === knownVersion + 1, 'the fetched newer state replaces the old one');
+  tabHidden = true;
+  const hiddenBefore = stateFetches().length;
+  currentState.version++;
+  sbChannel.emit('postgres_changes', { eventType: 'UPDATE', new: { code: roomCode, version: currentState.version } });
+  assert(!w.Game2080.syncInfo().scheduled && w.Game2080.syncInfo().dirty, 'while the tab is hidden a change only marks the state as pending');
+  tabHidden = false;
+  d.dispatchEvent(new w.Event('visibilitychange'));
+  assert(w.Game2080.syncInfo().scheduled && !w.Game2080.syncInfo().dirty, 'returning to the tab schedules the pending fetch');
+  await sleep(3200);
+  assert(stateFetches().length === hiddenBefore + 1 && w.Game2080.state.version === currentState.version, 'returning to the tab fetches the state exactly once');
+  const sofiaRow = () => Array.from(d.querySelectorAll('#lobbyPlayers .lobby-player')).find(el => el.textContent.includes('Sofía'));
+  assert(sofiaRow() && sofiaRow().querySelector('.dot.offline'), 'a player the server reports offline starts offline');
+  realtime.presence = { p1: [{ playerId: 'p1' }], p3: [{ playerId: 'p3' }] };
+  sbChannel.emit('presence', {});
+  assert(sofiaRow() && sofiaRow().querySelector('.dot.online') && w.Game2080.syncInfo().present.includes('p3'), 'Realtime Presence marks a tracked player online');
+  realtime.presence = { p1: [{ playerId: 'p1' }] };
+  sbChannel.emit('presence', {});
+  assert(sofiaRow() && sofiaRow().querySelector('.dot.offline'), 'a player who leaves Presence falls back to the server flag');
+  const totalFetches = stateFetches().length;
+  assert(totalFetches === fetchesBefore + 2, 'in Supabase mode full fetches happen only after a version change or a return to the tab');
+  $('logoutButton').click();
+  await sleep(80);
+  assert(sbClient.removed.indexOf(sbChannel) >= 0 && sbChannel.unsubscribed, 'logging out leaves the Realtime channel');
+  assert(ctx.errors.length === 0, 'no Supabase mode errors: ' + ctx.errors.join(' | '));
+  ctx.dom.window.close();
+  ctx = makeDom(session, null, window => { fakeSupabase(window); delete window.supabase; });
+  w = ctx.dom.window; d = w.document;
+  await sleep(120);
+  const sbScript = d.querySelector('script[src*="@supabase/supabase-js@2.120.0/dist/umd/supabase.js"]');
+  assert(sbScript && /^sha256-[A-Za-z0-9+/]+=*$/.test(sbScript.integrity) && sbScript.crossOrigin === 'anonymous', 'supabase-js 2.120.0 is lazy-loaded from jsDelivr with SRI and crossorigin=anonymous');
+  ctx.dom.window.close();
 
   // Errores del servidor llegan como mensajes legibles.
   ctx = makeDom();

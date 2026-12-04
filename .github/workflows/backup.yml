@@ -1,0 +1,68 @@
+# Respaldo diario cifrado de la partida (00:30 hora de Bogotá, después del cierre de medianoche).
+# La llamada diaria también cuenta como actividad y evita que el proyecto gratuito se pause.
+# Secretos del repositorio necesarios (Settings > Secrets and variables > Actions):
+#   GAME_API_URL       https://<ref>.supabase.co/functions/v1/game
+#   GAME_ADMIN_SECRET  el secreto de administración (está en tu .env local)
+#   BACKUP_PASSPHRASE  una frase larga solo tuya para cifrar el archivo
+# Descifrar: openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in backup-AAAA-MM-DD.json.enc -out backup.json
+name: Respaldo diario
+
+on:
+  schedule:
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Comprobar secretos
+        env:
+          GAME_API_URL: ${{ secrets.GAME_API_URL }}
+          GAME_ADMIN_SECRET: ${{ secrets.GAME_ADMIN_SECRET }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          missing=""
+          [ -n "$GAME_API_URL" ] || missing="$missing GAME_API_URL"
+          [ -n "$GAME_ADMIN_SECRET" ] || missing="$missing GAME_ADMIN_SECRET"
+          [ -n "$BACKUP_PASSPHRASE" ] || missing="$missing BACKUP_PASSPHRASE"
+          if [ -n "$missing" ]; then
+            echo "::error::Faltan secretos del repositorio:$missing (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+
+      - name: Descargar el respaldo
+        env:
+          GAME_API_URL: ${{ secrets.GAME_API_URL }}
+          GAME_ADMIN_SECRET: ${{ secrets.GAME_ADMIN_SECRET }}
+        run: node scripts/admin.js backup --out backup.json
+
+      - name: Cifrar
+        id: encrypt
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          name="backup-$(TZ=America/Bogota date +%F).json.enc"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in backup.json -out "$name" -pass env:BACKUP_PASSPHRASE
+          rm -f backup.json
+          echo "file=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: respaldo-${{ github.run_id }}
+          path: ${{ steps.encrypt.outputs.file }}
+          retention-days: 90
+          if-no-files-found: error
