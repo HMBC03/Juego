@@ -1,0 +1,9 @@
+# Configuración del proyecto Supabase de 2080 · Los últimos días (escrita a mano: la CLI no corre en este equipo).
+# Proyecto remoto: theiqspavkqozlmuftxc (https://theiqspavkqozlmuftxc.supabase.co).
+project_id = "2080-los-ultimos-dias"
+
+[functions.game]
+enabled = true
+# La función identifica a los jugadores por PIN y a cron/administración por cabeceras secretas.
+verify_jwt = false
+entrypoint = "./functions/game/index.ts"
