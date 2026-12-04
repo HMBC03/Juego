@@ -1,0 +1,5 @@
+# Vercel solo publica el juego: todo lo demás (servidor local, pruebas, .env, .dev-state.json con PIN) queda fuera.
+/*
+!Index.html
+!config.js
+!vercel.json
